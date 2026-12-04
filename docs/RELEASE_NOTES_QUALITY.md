@@ -16,6 +16,6 @@ The offline checker requires a `by @handle` credit at the end of **each change b
 
 The read-only CI gate checks Markdown structure, summaries, obvious duplicates, raw generated bullets and links. It cannot prove factual correctness, semantics, author identity or GitHub body equality; review these manually against the tagged code and release history.
 
-The current `sync-release-notes.yml` has **separate write privileges**. Do not assume passing this quality check grants permission to edit older GitHub Release bodies. Before any historical public-body sync, separately review the exact canonical note, back up the current remote body, check remote concurrency, update **body only** with explicit approval, and verify it by a fresh GitHub API read. Retain tag, published date, title, draft/prerelease status, assets and registry artifacts. This PR does not dispatch or change the existing publishing workflow.
+`sync-release-notes.yml` is **read-only**: it validates the versioned notes and the repair guards but never edits a GitHub Release. Passing it does not grant permission to edit older GitHub Release bodies. A historical body correction is a separately approved, single-tag maintainer operation described in [HISTORICAL_RELEASE_BODY_REPAIRS.md](HISTORICAL_RELEASE_BODY_REPAIRS.md). It retains the tag, title, published date, draft/prerelease status, Latest designation, assets and crates.io artifacts.
 
 Tracked in #49.

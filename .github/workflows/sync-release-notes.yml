@@ -1,47 +1,33 @@
-name: Sync reviewed Rust release notes
+name: Validate historical release notes
 
 on:
   push:
     branches: [main]
     paths:
       - "docs/releases/**"
+      - "scripts/reconcile_historical_release_bodies.py"
+      - "scripts/test_reconcile_historical_release_bodies.py"
+      - ".github/workflows/sync-release-notes.yml"
+  pull_request:
+    paths:
+      - "docs/releases/**"
+      - "scripts/reconcile_historical_release_bodies.py"
+      - "scripts/test_reconcile_historical_release_bodies.py"
       - ".github/workflows/sync-release-notes.yml"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  sync:
+  validate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Validate release note structure and attribution
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-          for file in Path("docs/releases").glob("v*.md"):
-              lines = file.read_text().rstrip().splitlines()
-              assert lines[0].startswith(f"## {file.stem} ("), file
-              assert lines[-1].startswith("**Full Changelog:**"), file
-              assert any(" by @" in line for line in lines), file
-              assert all(re.search(r" by @[\w-]+$", line) for line in lines if line.startswith("- ") and " by @" in line), file
-          PY
-      - name: Edit existing GitHub Release descriptions only
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          for note in docs/releases/v*.md; do
-            tag=$(basename "$note" .md)
-            if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-              gh release edit "$tag" --repo "$GH_REPO" --title "cubrid-rs $tag" --notes-file "$note"
-            fi
-          done
+      - name: Validate versioned release descriptions
+        run: python3 scripts/release_notes_quality.py
+      - name: Run offline historical body repair guard fixtures
+        run: python3 -m unittest discover -s scripts -p test_reconcile_historical_release_bodies.py -v
