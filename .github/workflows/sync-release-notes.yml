@@ -1,26 +1,20 @@
-name: Verify and synchronize historical release notes
+name: Validate historical release notes
 
 on:
   push:
     branches: [main]
     paths:
       - "docs/releases/**"
+      - "scripts/reconcile_historical_release_bodies.py"
+      - "scripts/test_reconcile_historical_release_bodies.py"
+      - ".github/workflows/sync-release-notes.yml"
+  pull_request:
+    paths:
+      - "docs/releases/**"
+      - "scripts/reconcile_historical_release_bodies.py"
+      - "scripts/test_reconcile_historical_release_bodies.py"
       - ".github/workflows/sync-release-notes.yml"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing public release tag (vX.Y.Z)
-        required: true
-        type: string
-      expected_body_sha256:
-        description: SHA-256 of the reviewed current GitHub body (UTF-8, no added newline)
-        required: true
-        type: string
-      exclusive_edit:
-        description: I have coordinated exclusive release editing through post-write verification
-        required: true
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -33,63 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: python3 scripts/release_notes_quality.py
-
-  publish:
-    needs: validate
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.exclusive_edit
-    permissions:
-      contents: write
-    concurrency:
-      group: historical-release-publication
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ inputs.tag }}
-      EXPECTED_BODY_SHA256: ${{ inputs.expected_body_sha256 }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check selected tag and capture its current public release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$EXPECTED_BODY_SHA256" =~ ^[a-f0-9]{64}$ ]]
-          test -f "docs/releases/$TAG.md"
-          gh api "repos/$GH_REPO/releases/tags/$TAG" > "$RUNNER_TEMP/release-before.json"
-          jq -e --arg tag "$TAG" '.tag_name == $tag and .draft == false and (.body | type == "string")' "$RUNNER_TEMP/release-before.json" >/dev/null
-          actual=$(jq -j '.body' "$RUNNER_TEMP/release-before.json" | sha256sum | cut -d' ' -f1)
-          test "$actual" = "$EXPECTED_BODY_SHA256"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-before-${{ inputs.tag }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/release-before.json
-          if-no-files-found: error
-      - name: Check for drift, update the body, and verify the public release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          note="$GITHUB_WORKSPACE/docs/releases/$TAG.md"
-          # Ignore download counters, which may advance during the operation.
-          snapshot() {
-            jq -Sc '{id,tag_name,name,target_commitish,created_at,published_at,draft,prerelease,immutable,assets:[.assets[]|del(.download_count)]|sort_by(.id)}' "$1"
-          }
-          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
-          endpoint="repos/$GH_REPO/releases/$(jq -er '.id' release-before.json)"
-          gh api "$endpoint" > release-current.json
-          diff <(snapshot release-before.json) <(snapshot release-current.json)
-          cmp <(jq -j '.body' release-before.json) <(jq -j '.body' release-current.json)
-          if ! cmp -s "$note" <(jq -j '.body' release-current.json); then
-            jq -n --rawfile body "$note" '{body:$body}' > release-patch.json
-            gh api --method PATCH "$endpoint" --input release-patch.json >/dev/null
-          fi
-          gh api "repos/$GH_REPO/releases/tags/$TAG" > release-after.json
-          cmp "$note" <(jq -j '.body' release-after.json)
-          diff <(snapshot release-before.json) <(snapshot release-after.json)
+      - name: Validate versioned release descriptions
+        run: python3 scripts/release_notes_quality.py
+      - name: Run offline historical body repair guard fixtures
+        run: python3 -m unittest discover -s scripts -p test_reconcile_historical_release_bodies.py -v
