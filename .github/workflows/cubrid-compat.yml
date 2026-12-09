@@ -1,0 +1,55 @@
+name: CUBRID compatibility
+
+# Manual only. Ordinary pull requests run the live suite on CUBRID 11.4 (ci.yml).
+# Run this before a release that makes claims about older servers.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: integration (${{ matrix.cubrid-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cubrid-version: ["11.2", "11.0"]
+    services:
+      cubrid:
+        image: cubrid/cubrid:${{ matrix.cubrid-version }}
+        env:
+          CUBRID_DB: testdb
+        ports:
+          - 33000:33000
+        options: >-
+          --health-cmd "csql -u dba testdb -c 'SELECT 1'"
+          --health-interval 15s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record the CUBRID server identity
+        run: |
+          set -euo pipefail
+          id=$(docker ps --filter "ancestor=cubrid/cubrid:${{ matrix.cubrid-version }}" -q | head -n 1)
+          [[ -n "$id" ]] || { echo "::error::CUBRID service container not found"; exit 1; }
+          rel=$(docker exec "$id" bash -lc 'cubrid_rel' | grep -m1 '^CUBRID')
+          digest=$(docker image inspect "cubrid/cubrid:${{ matrix.cubrid-version }}" --format '{{index .RepoDigests 0}}')
+          printf 'Server: %s\nImage: %s\n' "$rel" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$rel" == "CUBRID ${{ matrix.cubrid-version }}."* ]] || { echo "::error::Expected CUBRID ${{ matrix.cubrid-version }}, got: $rel"; exit 1; }
+      - name: Run integration tests
+        env:
+          CUBRID_TEST_URL: "cubrid://dba:@localhost:33000/testdb"
+          CUBRID_DSN: "cubrid://dba:@localhost:33000/testdb"
+        run: |
+          set -euo pipefail
+          cargo test --workspace -- --ignored 2>&1 | tee "$RUNNER_TEMP/live-tests.log"
+          passed=$(awk '/^test result: ok\./ {n += $4} END {print n + 0}' "$RUNNER_TEMP/live-tests.log")
+          echo "Live tests passed: $passed" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$passed" -gt 0 ]] || { echo "::error::No live CUBRID test ran"; exit 1; }
