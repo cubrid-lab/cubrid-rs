@@ -1,47 +1,23 @@
-> **Last updated**: 2026-03-20
->
->
-> 📋 [GitHub Milestones](https://github.com/cubrid-lab/cubrid-rs/milestones)
-
----
-
-
 # Roadmap
 
-## v0.1.0 - Project Scaffold (Current)
-- [x] Multi-crate Cargo workspace
-- [x] Project infrastructure (CI, labels, templates)
-- [x] Documentation (PRD, TDD, Architecture, Protocol Research)
+The workspace currently declares version 0.1.0. Implementation does not imply verified compatibility or registry publication.
 
-## v0.2.0 - Protocol Foundation
-- [ ] Packet framing (read/write)
-- [ ] Broker handshake
-- [ ] Database authentication
-- [ ] Connection close
+## Current implementation
 
-## v0.3.0 - Minimal Sync Driver
-- [ ] `cubrid-client::Client::connect()`
-- [ ] Simple query execution
-- [ ] Result row iteration
-- [ ] Type mapping (basic types)
+- Native CAS framing and handshake, synchronous and Tokio clients, query/transaction APIs and sync/async pools exist in the workspace.
+- The current API, protocol correctness, cancellation, ownership and session lifecycle still require verification. See [design #34](https://github.com/cubrid-lab/cubrid-rs/issues/34).
 
-## v0.4.0 - Prepared Statements
-- [ ] Bind parameter encoding
-- [ ] Server-side cursors
-- [ ] Lazy fetch (batches of 100)
+## Next: correctness and compatibility
 
-## v0.5.0 - Async Driver
-- [ ] `cubrid-tokio::Client`
-- [ ] Async connect, query, fetch
-- [ ] Backpressure handling
+- [ ] Review the proposed release and architecture decisions and record explicit sign-off.
+- [ ] Bound CAS frames (#59), preserve pool capacity (#60), isolate pooled sessions (#61), and retire interrupted sessions (#62).
+- [ ] Clarify statement execution and session ownership (#63).
+- [ ] Verify declared Rust MSRV (#33), default development CUBRID 11.4 (#46), and independent transaction visibility (#52).
 
-## v0.6.0 - Connection Pool
-- [ ] `cubrid-pool::Pool`
-- [ ] Health checks
-- [ ] Idle connection management
+## Next: release candidate verification
 
-## v1.0.0 - Stable Release
-- [ ] API freeze
-- [ ] Full type support
-- [ ] Performance benchmarks
-- [ ] Published to crates.io
+- [ ] Verify supported real CUBRID versions and failure paths on the exact candidate commit (#37).
+- [ ] Validate versioned crate dependencies, package artifacts and clean external consumers (#37).
+- [ ] Reconcile release notes and provenance (#49).
+
+No 1.0 date or registry publication is implied. Release decisions follow the reviewed repository policy and actual evidence.
