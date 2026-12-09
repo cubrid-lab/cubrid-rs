@@ -78,6 +78,23 @@ impl AsyncConnection {
         Ok(())
     }
 
+    /// Send one request and read its response.
+    ///
+    /// The connection is marked broken before any I/O and cleared only once the
+    /// whole response has been read. If this future is dropped part-way (a
+    /// `tokio::time::timeout`, `select!` or task abort), the request may be
+    /// partly written or its response unread, so the stream cannot be reused:
+    /// the next request would send into a half-written frame or read the
+    /// previous response as its own. A future dropped before it is first polled
+    /// does no I/O and leaves the connection usable. Nothing is replayed.
+    pub async fn round_trip(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        self.broken = true;
+        self.send_framed(data).await?;
+        let response = self.recv_framed().await?;
+        self.broken = false;
+        Ok(response)
+    }
+
     /// Receive a framed response.
     ///
     /// Wire format: `[4-byte DATA_LENGTH (big-endian)][CAS_INFO (4 bytes)][body (DATA_LENGTH bytes)]`

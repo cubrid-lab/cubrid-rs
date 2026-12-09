@@ -194,8 +194,7 @@ impl Client {
         let final_sql = interpolate_params(sql, params);
         let cas_info = conn.cas_info();
         let req = request::write_prepare_and_execute(&final_sql, auto_commit, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) = response::parse_prepare_and_execute(&resp, proto_version)?;
         conn.set_cas_info(new_cas_info);
@@ -240,8 +239,7 @@ impl Client {
         let final_sql = interpolate_params(sql, params);
         let cas_info = conn.cas_info();
         let req = request::write_prepare_and_execute(&final_sql, auto_commit, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) = response::parse_prepare_and_execute(&resp, proto_version)?;
         conn.set_cas_info(new_cas_info);
@@ -285,8 +283,7 @@ impl Client {
         let conn = self.conn_mut()?;
         let cas_info = conn.cas_info();
         let req = request::write_prepare(sql, auto_commit, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) = response::parse_prepare(&resp)?;
         conn.set_cas_info(new_cas_info);
@@ -319,8 +316,7 @@ impl Client {
         let conn = self.conn_mut()?;
         let cas_info = conn.cas_info();
         let req = handshake::write_get_db_version(auto_commit, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
         let (version, new_cas_info) = handshake::parse_get_db_version(&resp)?;
         conn.set_cas_info(new_cas_info);
         Ok(version)
@@ -393,8 +389,7 @@ impl Client {
         let conn = self.conn_mut()?;
         let cas_info = conn.cas_info();
         let req = handshake::write_end_tran(tran_type, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
         let new_cas_info = parse_simple_response(&resp)?;
         conn.set_cas_info(new_cas_info);
         Ok(())
@@ -404,10 +399,8 @@ impl Client {
         if let Some(conn) = self.conn.as_mut() {
             let cas_info = conn.cas_info();
             let req = request::write_close_req_handle(handle, &cas_info);
-            if conn.send_framed(&req).await.is_ok() {
-                if let Ok(resp) = conn.recv_framed().await {
-                    let _ = parse_simple_response(&resp);
-                }
+            if let Ok(resp) = conn.round_trip(&req).await {
+                let _ = parse_simple_response(&resp);
             }
         }
     }
@@ -427,8 +420,7 @@ impl Client {
             let conn = self.conn_mut()?;
             let cas_info = conn.cas_info();
             let req = request::write_fetch(query_handle, fetched_count, fetch_size, &cas_info);
-            conn.send_framed(&req).await?;
-            let resp = conn.recv_framed().await?;
+            let resp = conn.round_trip(&req).await?;
 
             let (fetch_result, new_cas_info) = response::parse_fetch(&resp, columns, stmt_type)?;
             conn.set_cas_info(new_cas_info);
@@ -482,8 +474,7 @@ impl Statement {
             auto_commit,
             &cas_info,
         );
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) =
             response::parse_execute(&resp, &self.columns, self.statement_type, proto_version)?;
@@ -523,8 +514,7 @@ impl Statement {
             auto_commit,
             &cas_info,
         );
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) =
             response::parse_execute(&resp, &self.columns, self.statement_type, proto_version)?;
@@ -1015,5 +1005,114 @@ mod tests {
             "the broken connection must be dropped"
         );
         assert_eq!(server.await.unwrap(), 0, "no SQL may reach the server");
+    }
+
+    /// A local CAS peer. It reads the first request, runs `reply`, then counts
+    /// every byte the client sends afterwards (a retry or a next request).
+    async fn cancel_peer<F, Fut>(reply: F) -> (Client, tokio::task::JoinHandle<usize>)
+    where
+        F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = tokio::net::TcpStream> + Send,
+    {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read exactly one framed request: [DATA_LENGTH][CAS_INFO + body].
+            let mut len = [0u8; 4];
+            sock.read_exact(&mut len).await.unwrap();
+            let mut request = vec![0u8; u32::from_be_bytes(len) as usize + 4];
+            sock.read_exact(&mut request).await.unwrap();
+            let mut sock = reply(sock).await;
+            let mut rest = Vec::new();
+            let _ = sock.read_to_end(&mut rest).await;
+            rest.len()
+        });
+        let conn = AsyncConnection::connect("127.0.0.1", port, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let client = Client {
+            conn: Some(conn),
+            auto_commit: false,
+            proto_version: 0,
+        };
+        (client, peer)
+    }
+
+    async fn assert_retired(mut client: Client, peer: tokio::task::JoinHandle<usize>) {
+        assert!(
+            client.is_closed(),
+            "an interrupted request must retire the session"
+        );
+        assert!(matches!(
+            client.commit().await,
+            Err(Error::ConnectionClosed)
+        ));
+        assert!(client.conn.is_none());
+        assert_eq!(
+            peer.await.unwrap(),
+            0,
+            "nothing may be sent or replayed afterwards"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeout_before_the_response_retires_the_session() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, peer) = cancel_peer(|mut sock| async move {
+            // Leave the response unsent past the caller's timeout, then close.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = sock.shutdown().await;
+            sock
+        })
+        .await;
+
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(50), client.commit()).await;
+        assert!(
+            outcome.is_err(),
+            "the request must still be waiting for its response"
+        );
+        assert_retired(client, peer).await;
+    }
+
+    #[tokio::test]
+    async fn a_timeout_in_the_middle_of_a_response_retires_the_session() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, peer) = cancel_peer(|mut sock| async move {
+            // Header and half a body, then silence.
+            let _ = sock.write_all(&[0, 0, 0, 8, 0, 0, 0, 0, 1, 2]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = sock.shutdown().await;
+            sock
+        })
+        .await;
+
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(50), client.commit()).await;
+        assert!(outcome.is_err());
+        assert_retired(client, peer).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_before_it_starts_leaves_the_session_usable() {
+        let (mut client, _peer) = cancel_peer(|sock| async move { sock }).await;
+        drop(client.commit()); // never polled: no I/O happened
+        assert!(!client.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_completed_exchange_keeps_the_session_usable() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, _peer) = cancel_peer(|mut sock| async move {
+            // END_TRAN reply: DATA_LENGTH 4 = result code only; CAS_INFO, then 0.
+            let _ = sock.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]).await;
+            sock
+        })
+        .await;
+        client.commit().await.unwrap();
+        assert!(!client.is_closed());
     }
 }
