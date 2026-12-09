@@ -42,7 +42,7 @@ identities or require repetitive credit boilerplate.
 
 ### Prerequisites
 
-- Rust 1.75 or later
+- Rust 1.85 or later
 - Git
 - Docker (for integration tests)
 

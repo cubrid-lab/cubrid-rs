@@ -5,7 +5,7 @@
 ## Native Rust workspace
 
 The workspace contains four crates:
-`cubrid-protocol` (bounded CAS framing/codecs), `cubrid-client` (sync), `cubrid-tokio` (async), `cubrid-pool` (pool). Their manifests inherit `workspace.package.version = 0.1.0`, edition 2021 and **declared MSRV 1.75**. Current CI tests **1.85 and stable**, not the declared minimum; do not claim 1.75 is verified.
+`cubrid-protocol` (bounded CAS framing/codecs), `cubrid-client` (sync), `cubrid-tokio` (async), `cubrid-pool` (pool). Their manifests inherit `workspace.package.version = 0.1.0`, edition 2021 and **declared MSRV 1.85**. CI builds and runs the unit tests (`--lib`) on **1.85 and stable**; `scripts/check_msrv_sync.py` keeps the manifest, CI matrix and docs in agreement. Live CUBRID tests run on stable only.
 
 Use rustup with a toolchain supporting Cargo, rustfmt and clippy, then:
 
