@@ -26,6 +26,7 @@
 pub mod codec;
 pub mod constants;
 pub mod error;
+pub mod frame;
 pub mod handshake;
 pub mod request;
 pub mod response;
