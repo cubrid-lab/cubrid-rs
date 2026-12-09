@@ -44,6 +44,8 @@ The full reverse engineering story — methodology, discoveries, pitfalls, and p
 
 ## Installation
 
+The following Cargo commands require the corresponding crates to be available in the registry. For a source checkout, see the [development setup guide](docs/DEVELOPMENT_SETUP.md). Parameterized examples also require `cubrid-protocol` as a direct dependency; async examples require Tokio with its runtime and macros features.
+
 ```bash
 # Sync client
 cargo add cubrid-client
@@ -55,17 +57,18 @@ cargo add cubrid-tokio
 cargo add cubrid-pool
 ```
 
-**Requirements**: Rust 1.75+
+**Toolchain:** The manifests declare Rust 1.75; CI currently tests Rust 1.85 and stable. Minimum-version verification is tracked in [#33](https://github.com/cubrid-lab/cubrid-rs/issues/33). Registry availability and package compatibility are separate from a workspace build; see [#37](https://github.com/cubrid-lab/cubrid-rs/issues/37).
 
 ## Quick Start — Sync Client
 
 ```rust,no_run
 use cubrid_client::Client;
+use cubrid_protocol::value::Value;
 
 fn main() -> Result<(), cubrid_client::Error> {
     let mut client = Client::connect("cubrid://dba:@localhost:33000/demodb")?;
-    let rows = client.query("SELECT * FROM athlete WHERE nation_code = ?", &["KOR"])?;
-    for row in rows {
+    let rows = client.query("SELECT * FROM athlete WHERE nation_code = ?", &[Value::from("KOR")])?;
+    for row in &rows.rows {
         println!("{:?}", row);
     }
     Ok(())
@@ -81,7 +84,7 @@ use cubrid_tokio::Client;
 async fn main() -> Result<(), cubrid_tokio::Error> {
     let mut client = Client::connect("cubrid://dba:@localhost:33000/demodb").await?;
     let rows = client.query("SELECT 1 + 1", &[]).await?;
-    for row in rows {
+    for row in &rows.rows {
         println!("{:?}", row);
     }
     Ok(())
@@ -91,14 +94,12 @@ async fn main() -> Result<(), cubrid_tokio::Error> {
 ## Quick Start — Connection Pool
 
 ```rust,no_run
-use cubrid_pool::Pool;
+use cubrid_pool::{AsyncPool, PoolConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let pool = Pool::builder()
-        .max_size(10)
-        .build("cubrid://dba:@localhost:33000/demodb")
-        .await?;
+    let config = PoolConfig::new("cubrid://dba:@localhost:33000/demodb").max_size(10);
+    let pool = AsyncPool::new(config).await?;
 
     let mut client = pool.get().await?;
     let rows = client.query("SELECT 1", &[]).await?;
@@ -125,10 +126,10 @@ cubrid://[user[:password]]@host[:port]/database
 
 | Crate | Status | Description |
 |:---|:---|:---|
-| [`cubrid-protocol`](https://crates.io/crates/cubrid-protocol) | ✅ Stable | CAS wire protocol codec — zero I/O dependencies |
-| [`cubrid-client`](https://crates.io/crates/cubrid-client) | ✅ Stable | Synchronous client with full query/transaction support |
-| [`cubrid-tokio`](https://crates.io/crates/cubrid-tokio) | ✅ Stable | Async client built on tokio |
-| [`cubrid-pool`](https://crates.io/crates/cubrid-pool) | ✅ Stable | Async connection pool with configurable limits |
+| [`cubrid-protocol`](https://crates.io/crates/cubrid-protocol) | Implemented; pre-1.0 | CAS wire protocol codec — zero I/O dependencies |
+| [`cubrid-client`](https://crates.io/crates/cubrid-client) | Implemented; pre-1.0 | Synchronous client with full query/transaction support |
+| [`cubrid-tokio`](https://crates.io/crates/cubrid-tokio) | Implemented; pre-1.0 | Async client built on tokio |
+| [`cubrid-pool`](https://crates.io/crates/cubrid-pool) | Implemented; pre-1.0 | Sync and async connection pools with configurable limits |
 
 ## Type Mapping
 
@@ -168,7 +169,7 @@ flowchart TD
     C --> C6[value.rs\nValue enum + type conversions]
     B --> D[cubrid-client/\nSync TCP client]
     B --> E[cubrid-tokio/\nAsync tokio client]
-    B --> F[cubrid-pool/\nAsync connection pool]
+    B --> F[cubrid-pool/\nSync and async connection pools]
     A --> G[docs/]
     G --> G1[PROTOCOL_RESEARCH.md\nReverse engineering narrative]
     G --> G2[PRD.md\nProduct requirements]
@@ -181,8 +182,10 @@ flowchart TD
 ```mermaid
 flowchart LR
     cubrid_pool[cubrid-pool] --> cubrid_client[cubrid-client]
+    cubrid_pool --> cubrid_tokio[cubrid-tokio]
+    cubrid_tokio --> cubrid_client
     cubrid_client --> cubrid_protocol[cubrid-protocol]
-    cubrid_tokio[cubrid-tokio] --> cubrid_protocol
+    cubrid_tokio --> cubrid_protocol
 ```
 
 ## Protocol Notes
@@ -221,7 +224,7 @@ Use the DSN format: `cubrid://[user[:password]]@host[:port]/database`.
 
 ### What Rust version is required?
 
-Rust 1.75 or later.
+The declared minimum is Rust 1.75; current CI runs 1.85 and stable. Actual minimum-version verification is tracked in [#33](https://github.com/cubrid-lab/cubrid-rs/issues/33).
 
 ### Does cubrid-rs require unsafe code?
 
@@ -229,7 +232,7 @@ No. All crates enforce `#![deny(unsafe_code)]`.
 
 ### Is async supported?
 
-Yes. `cubrid-tokio` provides a fully async client built on tokio. `cubrid-pool` provides async connection pooling on top of it.
+Yes. `cubrid-tokio` provides a fully async client built on tokio. `cubrid-pool` provides synchronous and asynchronous connection pools. Pool and cancellation correctness remain under verification.
 
 ### Does this use C libraries or FFI?
 
