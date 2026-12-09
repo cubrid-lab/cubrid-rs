@@ -20,47 +20,28 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Test the classifier
+        run: python3 -m unittest discover -s scripts -p test_ci_scope.py -v
       - id: scope
-        name: Classify changed paths and test the classifier
+        name: Classify changed paths
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          is_docs_only() {
-            local path seen=0
-            while IFS= read -r -d '' path; do
-              seen=1
-              case "$path" in
-                *.md|*.mdx|*.rst|docs/*.png|docs/*.jpg|docs/*.jpeg|docs/*.svg|docs/*.webp) ;;
-                *) return 1 ;;
-              esac
-            done
-            [[ "$seen" -eq 1 ]]
-          }
-          is_docs_only < <(printf 'README.md\0docs/guide.md\0')
-          if is_docs_only < <(printf 'README.md\0src/client.go\0'); then
-            echo "::error::Mixed source/doc changes were misclassified"
-            exit 1
-          fi
-          if is_docs_only < <(printf '.github/workflows/ci.yml\0'); then
-            echo "::error::A CI policy change was misclassified"
-            exit 1
-          fi
-          if is_docs_only < /dev/null; then
-            echo "::error::Missing changed files were misclassified"
-            exit 1
-          fi
           docs_only=false
-          if [[ "$EVENT_NAME" == pull_request ]] &&
-             git rev-parse --verify HEAD^2 >/dev/null 2>&1 &&
-             git -c core.quotePath=false diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/changed-paths.bin"; then
-            if is_docs_only < "$RUNNER_TEMP/changed-paths.bin"; then
-              docs_only=true
+          if [[ "$EVENT_NAME" == pull_request ]] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            # Run the classifier as it exists on the base branch, so a pull
+            # request cannot change the rule that judges its own diff. If the
+            # base has no classifier yet, or it fails, run full validation.
+            if git show HEAD^1:scripts/ci_scope.py > "$RUNNER_TEMP/ci_scope.py" 2>/dev/null &&
+               result=$(python3 "$RUNNER_TEMP/ci_scope.py" HEAD^1 HEAD); then
+              docs_only=${result#docs_only=}
             fi
           else
-            echo "Non-PR event or diff unavailable: full validation"
+            echo "Non-PR event: full validation"
           fi
+          [[ "$docs_only" == true ]] || docs_only=false
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "Validation scope: docs_only=$docs_only" >> "$GITHUB_STEP_SUMMARY"
 
