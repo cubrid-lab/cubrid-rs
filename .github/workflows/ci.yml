@@ -39,15 +39,12 @@ jobs:
         run: cargo test --workspace --lib
 
   integration:
+    name: integration (11.4)
     runs-on: ubuntu-latest
     needs: [lint, test]
-    strategy:
-      fail-fast: false
-      matrix:
-        cubrid-version: ["11.2", "11.0"]
     services:
       cubrid:
-        image: cubrid/cubrid:${{ matrix.cubrid-version }}
+        image: cubrid/cubrid:11.4
         env:
           CUBRID_DB: testdb
         ports:
@@ -61,10 +58,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - name: Record and check the CUBRID server identity
+        run: |
+          set -euo pipefail
+          id=$(docker ps --filter "ancestor=cubrid/cubrid:11.4" -q | head -n 1)
+          [[ -n "$id" ]] || { echo "::error::CUBRID service container not found"; exit 1; }
+          rel=$(docker exec "$id" bash -lc 'cubrid_rel' | grep -m1 '^CUBRID')
+          digest=$(docker image inspect cubrid/cubrid:11.4 --format '{{index .RepoDigests 0}}')
+          printf 'Server: %s\nImage: %s\n' "$rel" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$rel" == "CUBRID 11.4."* ]] || { echo "::error::Expected CUBRID 11.4, got: $rel"; exit 1; }
       - name: Run integration tests
         env:
           # Test helpers read these vars: client/tokio use CUBRID_TEST_URL,
           # pool uses CUBRID_DSN. DB name must match the service's CUBRID_DB (testdb).
           CUBRID_TEST_URL: "cubrid://dba:@localhost:33000/testdb"
           CUBRID_DSN: "cubrid://dba:@localhost:33000/testdb"
-        run: cargo test --workspace -- --ignored
+        run: |
+          set -euo pipefail
+          cargo test --workspace -- --ignored 2>&1 | tee "$RUNNER_TEMP/live-tests.log"
+          # A lane in which nothing ran is not a passing lane.
+          passed=$(awk '/^test result: ok\./ {n += $4} END {print n + 0}' "$RUNNER_TEMP/live-tests.log")
+          echo "Live tests passed: $passed" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$passed" -gt 0 ]] || { echo "::error::No live CUBRID test ran"; exit 1; }

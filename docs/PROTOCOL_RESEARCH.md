@@ -677,7 +677,7 @@ fn test_prepare_request_bytes() {
 Integration tests run against a real CUBRID 11.2 instance in Docker:
 
 ```bash
-docker run -d -p 33000:33000 cubrid/cubrid:11.2
+docker run -d -p 33000:33000 cubrid/cubrid:11.4
 CUBRID_DSN="cubrid://dba:@localhost:33000/demodb" cargo test -p cubrid-client --test integration
 ```
 
