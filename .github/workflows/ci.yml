@@ -17,6 +17,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Check MSRV declaration, CI matrix and docs agree
+        run: python3 scripts/check_msrv_sync.py
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
