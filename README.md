@@ -24,7 +24,7 @@ cubrid-rs was not built from an official protocol specification — **none exist
 The full reverse engineering story — methodology, discoveries, pitfalls, and protocol details — is documented in **[PROTOCOL_RESEARCH.md](docs/PROTOCOL_RESEARCH.md)**.
 
 **Key discoveries include:**
-- The `FC=41` (PrepareAndExecute) function code doesn't support server-side bind parameters — requiring client-side SQL interpolation
+- The `FC=41` (PrepareAndExecute) function code doesn't carry bind parameters; parameterized calls use `FC=2` + `FC=3`, where the bind values follow the fixed arguments as `(type, value)` pairs
 - Stored procedure results embed actual type codes inside value data (column metadata reports NULL type)
 - Two distinct write families (`write_*` raw vs `add_*` length-prefixed) that cause silent data corruption when confused
 - A gap in the DataType enum (no type code 20) that's intentional, not a bug

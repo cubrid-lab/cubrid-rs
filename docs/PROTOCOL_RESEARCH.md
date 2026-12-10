@@ -13,7 +13,7 @@ This document tells the story of how the CUBRID CAS (Common Application Server) 
 3. [Connection Sequence](#3-connection-sequence)
 4. [Packet Framing](#4-packet-framing)
 5. [Function Code System](#5-function-code-system)
-6. [FC=41 PrepareAndExecute — The Fallback Decision](#6-fc41-prepareandexecute--the-fallback-decision)
+6. [FC=41 PrepareAndExecute — Why Parameters Use FC=2 and FC=3](#6-fc41-prepareandexecute--why-parameters-use-fc2-and-fc3)
 7. [Bind Parameter Encoding](#7-bind-parameter-encoding)
 8. [Response Parsing Architecture](#8-response-parsing-architecture)
 9. [Column Metadata and the Legacy Type Flag](#9-column-metadata-and-the-legacy-type-flag)
@@ -212,7 +212,7 @@ Some function codes exist in the CAS protocol but are either deprecated, driver-
 
 ---
 
-## 6. FC=41 PrepareAndExecute — The Fallback Decision
+## 6. FC=41 PrepareAndExecute — Why Parameters Use FC=2 and FC=3
 
 This was one of the most consequential protocol discoveries in the project.
 
@@ -226,86 +226,59 @@ FC=41 (`PREPARE_AND_EXECUTE`) combines preparation and execution into a single r
 
 We discovered this by trying to send parameterized queries through FC=41 and getting garbled results. Cross-referencing with cubrid-go confirmed: when you use FC=41, bind parameters in the SQL (the `?` placeholders) are simply ignored. The server prepares and executes the literal SQL string as-is.
 
-### The Solution: Client-Side Parameter Interpolation
+### The Solution: Prepare, then Execute with Bound Values
 
-All three reference implementations solve this the same way: when using FC=41, perform client-side SQL interpolation. Replace `?` placeholders with properly escaped literal values before sending the SQL string to the server.
+Earlier versions of this driver substituted `?` placeholders on the client and sent the result through FC=41. That path was replaced after the FC=3 bind layout was verified against CUBRID 11.4.6 (section 7). Now:
 
-Our implementation in `cubrid-client/src/lib.rs`:
-
-```rust
-fn interpolate_params(sql: &str, params: &[Value]) -> String {
-    let mut result = String::with_capacity(sql.len() + params.len() * 16);
-    let mut param_idx = 0;
-    for ch in sql.chars() {
-        if ch == '?' && param_idx < params.len() {
-            result.push_str(&params[param_idx].to_sql_literal());
-            param_idx += 1;
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
-```
-
-### The Tradeoff
-
-| Approach | Round-trips | Bind params | SQL injection risk |
+| Call | Path | Round-trips | Parameters |
 |:---|:---|:---|:---|
-| FC=2 + FC=3 (Prepare + Execute) | 2 | Server-side ✅ | None |
-| FC=41 (PrepareAndExecute) | 1 | Client-side interpolation | Mitigated by `to_sql_literal()` |
+| `query` / `execute` with no parameters | FC=41 | 1 | none |
+| `query` / `execute` with parameters | FC=2, FC=3, FC=6 | 3 | typed bind values, separate from the SQL text |
+| `Statement::execute` / `query_with` | FC=3 on an existing handle | 1 per run | typed bind values |
 
-We chose FC=41 as our default path for all queries, with careful escaping in `to_sql_literal()`. This matches the approach used by cubrid-go and pycubrid. The escaping handles:
-
-- Single quotes in strings (`'O''Brien'`)
-- NULL as literal `NULL`
-- Binary data as hex literals
-- Numeric values as-is (no quoting)
-- Date/time values as CUBRID timestamp literals
-
-### Why Not Always Use FC=2 + FC=3?
-
-Performance. In benchmarks against CUBRID 11.2, FC=41 is measurably faster for simple queries because it eliminates a network round-trip. For prepared statements that are executed many times with different parameters, FC=2 + FC=3 would be more appropriate — but cubrid-rs currently optimizes for the common case of one-shot queries.
+There is no fallback to SQL interpolation: a parameter-count mismatch or an unbindable value is returned as an error before anything is sent.
 
 ---
 
 ## 7. Bind Parameter Encoding
 
-When using FC=3 (`EXECUTE`) with a previously prepared statement (FC=2), bind parameters are encoded as type-tagged binary records:
+**Correction.** An earlier version of this section described each parameter as a single `[int32 size][type][value]` record placed after the max-row argument. The server rejected that layout (`-1007`, unknown type). The authoritative layout is in `fn_execute_internal` (`src/broker/cas_function.c` in the CUBRID source) and was confirmed live on CUBRID 11.4.6.
+
+An Execute (FC=3) request is a sequence of length-prefixed arguments:
 
 ```text
-[int32 value_size] [u8 data_type] [value_bytes ...]
+0  handle            [i32 4]  [i32]
+1  flag              [i32 1]  [u8]
+2  max_col_size      [i32 4]  [i32]
+3  max_row           [i32 4]  [i32]
+4  param_mode        [i32 0]                      (empty: all parameters are IN)
+5  fetch_flag        [i32 1]  [u8]
+6  auto_commit       [i32 1]  [u8]
+7  forward_only      [i32 1]  [u8]
+8  cache_time        [i32 8]  [i32 sec][i32 usec]
+9  query_timeout     [i32 4]  [i32]
+10.. bind values, two arguments per parameter:
+     type            [i32 1]  [u8 data_type]
+     value           [i32 len][value bytes]       (NULL: type 0 and [i32 0])
 ```
 
-### Encoding Details
+The bind values come after every fixed argument. Each value argument is length-prefixed like any other argument.
 
-- `value_size`: Big-endian int32. Total size of `data_type` byte + `value_bytes`.
-- `data_type`: Single byte mapping to the CAS type constant (see Appendix B).
-- `value_bytes`: Type-specific binary encoding.
+### Value encodings
 
-### NULL Handling
+| Value | Type byte | Value bytes |
+|:---|:---|:---|
+| SHORT, BOOL | Short | i16 |
+| INT / BIGINT | Int / Bigint | i32 / i64 |
+| FLOAT / DOUBLE | Float / Double | IEEE 754 f32 / f64 |
+| STRING (also used for NUMERIC) | String | UTF-8 bytes plus a trailing `0x00` |
+| BYTES | VarBit | raw bytes |
+| DATE | Date | year, month, day as i16 |
+| TIME | Time | `0, 0, 0`, hour, minute, second as i16 (`net_arg_get_time` skips a year/month/day prefix) |
+| TIMESTAMP | Timestamp | year, month, day, hour, minute, second as i16 |
+| DATETIME | Datetime | the six fields plus milliseconds as i16 |
 
-NULL values are encoded with a special sentinel:
-
-```text
-[int32 0x00000000]    — value_size = 0 signals NULL
-```
-
-No data_type or value_bytes follow. This is consistent across all three reference implementations.
-
-### String Encoding
-
-Strings are encoded as:
-
-```text
-[int32 total_size] [u8 STRING_TYPE] [string_bytes ...] [0x00]
-```
-
-Note the **null terminator** — CUBRID expects C-style null-terminated strings in the wire protocol. If you omit the trailing `0x00`, the server reads past the end of your string into the next parameter. We discovered this when our second parameter was consistently getting truncated by one byte.
-
-### Numeric Types
-
-Integer types use fixed-width big-endian encoding: `i16` for SHORT, `i32` for INT, `i64` for BIGINT. Floating-point values use IEEE 754 big-endian encoding.
+Notes verified live: a zero-length value argument is read as NULL, so an empty byte string cannot be bound and is rejected by the driver. The null terminator on strings is required: without it the server reads past the string. Numeric columns accept `String`, `Double`, `Int` and `Long` values; a NUMERIC column reads back as a decimal string.
 
 ---
 
