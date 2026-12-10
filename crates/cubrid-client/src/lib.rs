@@ -85,6 +85,15 @@ pub enum Error {
     },
 }
 
+/// Hand out a process-unique id for each connected client.
+///
+/// A prepared handle is only valid on the CAS session that created it, so a
+/// [`Statement`] records the id of its client and refuses any other.
+fn next_session_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A synchronous CUBRID database client.
 ///
 /// Connects to a CUBRID broker via TCP and communicates using the CAS
@@ -100,6 +109,8 @@ pub struct Client {
     auto_commit: bool,
     /// A statement was sent with auto-commit off and no COMMIT/ROLLBACK has completed since.
     in_transaction: bool,
+    /// Process-unique id; see [`next_session_id`].
+    session: u64,
     proto_version: i32,
 }
 
@@ -164,6 +175,7 @@ impl Client {
             conn: Some(conn),
             auto_commit: dsn.auto_commit,
             in_transaction: false,
+            session: next_session_id(),
             proto_version: result.proto_version,
         })
     }
@@ -303,6 +315,7 @@ impl Client {
             columns: result.columns,
             closed: false,
             sql: sql.to_string(),
+            session: self.session,
         })
     }
 
@@ -471,6 +484,13 @@ impl Drop for Client {
 ///
 /// Created via [`Client::prepare`]. Must be explicitly closed via [`Statement::close`]
 /// to release the server-side query handle.
+///
+/// A statement belongs to the client (CAS session) that prepared it: `execute`,
+/// `query_with` and `close` return an error for any other client instead of
+/// sending it a handle it does not own. With no parameters the prepared handle is
+/// executed; with parameters they are interpolated into the SQL text and sent as
+/// one PrepareAndExecute request, not bound server-side (typed FC=2/FC=3 binding
+/// is tracked separately).
 pub struct Statement {
     query_handle: i32,
     statement_type: StatementType,
@@ -478,9 +498,23 @@ pub struct Statement {
     columns: Vec<ColumnMetaData>,
     closed: bool,
     sql: String,
+    /// Id of the client (CAS session) that prepared this statement.
+    session: u64,
 }
 
 impl Statement {
+    /// Refuse a client other than the one that prepared this statement: the
+    /// server-side handle exists only on that CAS session.
+    fn check_owner(&self, client: &Client) -> Result<(), Error> {
+        if client.session == self.session {
+            Ok(())
+        } else {
+            Err(Error::Protocol(ProtocolError::InvalidPacket(
+                "statement was prepared on a different client session".to_string(),
+            )))
+        }
+    }
+
     /// Execute this prepared statement with the given parameters.
     ///
     /// Returns the number of affected rows.
@@ -488,6 +522,7 @@ impl Statement {
         if self.closed {
             return Err(Error::ConnectionClosed);
         }
+        self.check_owner(client)?;
         if !params.is_empty() {
             // Parameters are not bound to this prepared handle. They are substituted
             // into the SQL text on the client (`interpolate_params`) and the result is
@@ -524,6 +559,10 @@ impl Statement {
     /// Query this prepared statement with the given parameters.
     ///
     /// Returns all rows.
+    #[deprecated(
+        since = "0.1.0",
+        note = "always fails: a statement does not own a connection; use `query_with(client, params)`"
+    )]
     pub fn query(&mut self, params: &[Value]) -> Result<QueryResult, Error> {
         // Note: this method takes &mut self but needs client for I/O.
         // For simplicity, we return an error — use Statement::query_with(client, params) instead.
@@ -542,6 +581,7 @@ impl Statement {
         if self.closed {
             return Err(Error::ConnectionClosed);
         }
+        self.check_owner(client)?;
         if !params.is_empty() {
             // Parameters are not bound to this prepared handle. They are substituted
             // into the SQL text on the client (`interpolate_params`) and the result is
@@ -609,6 +649,7 @@ impl Statement {
         if self.closed {
             return Ok(());
         }
+        self.check_owner(client)?;
         self.closed = true;
         if self.query_handle > 0 {
             client.close_query_handle(self.query_handle);
@@ -1045,6 +1086,7 @@ mod tests {
             columns: vec![],
             closed: false,
             sql: String::new(),
+            session: 0,
         };
         assert_eq!(stmt.bind_count(), 3);
         assert_eq!(stmt.statement_type(), StatementType::Select);
@@ -1073,6 +1115,7 @@ mod tests {
             conn: Some(conn),
             auto_commit: true,
             in_transaction: false,
+            session: 0,
             proto_version: 0,
         };
 
@@ -1086,5 +1129,56 @@ mod tests {
             "the broken connection must be dropped"
         );
         assert_eq!(server.join().unwrap(), 0, "no SQL may reach the server");
+    }
+
+    fn closed_client(session: u64) -> Client {
+        Client {
+            conn: None,
+            auto_commit: true,
+            in_transaction: false,
+            session,
+            proto_version: 0,
+        }
+    }
+
+    fn statement_on(session: u64) -> Statement {
+        Statement {
+            query_handle: 7,
+            statement_type: StatementType::Select,
+            bind_count: 0,
+            columns: vec![],
+            closed: false,
+            sql: "SELECT 1".to_string(),
+            session,
+        }
+    }
+
+    fn is_wrong_session(err: &Error) -> bool {
+        matches!(err, Error::Protocol(ProtocolError::InvalidPacket(m)) if m.contains("different client session"))
+    }
+
+    #[test]
+    fn test_statement_refuses_a_different_session() {
+        let mut other = closed_client(2);
+        let mut stmt = statement_on(1);
+
+        // The ownership check runs before any I/O or connection check.
+        assert!(is_wrong_session(
+            &stmt.execute(&mut other, &[]).unwrap_err()
+        ));
+        assert!(is_wrong_session(
+            &stmt.query_with(&mut other, &[]).unwrap_err()
+        ));
+        assert!(is_wrong_session(&stmt.close(&mut other).unwrap_err()));
+        // A refused close must not mark the statement closed: its owner can still close it.
+        assert!(!stmt.closed);
+        assert_eq!(stmt.query_handle, 7);
+
+        // The owning session is accepted by the check (it then fails on the dead connection).
+        let mut owner = closed_client(1);
+        assert!(matches!(
+            stmt.execute(&mut owner, &[]).unwrap_err(),
+            Error::ConnectionClosed
+        ));
     }
 }
