@@ -1136,3 +1136,84 @@ fn test_last_insert_id_no_insert() {
 
     client.close().expect("close");
 }
+
+// ─── Two-session transaction visibility ──────────────────────────────────────
+
+fn marker_ids(client: &mut Client, table: &str) -> Vec<i32> {
+    let result = client
+        .query(&format!("SELECT id FROM {table} ORDER BY id"), &[])
+        .expect("select markers");
+    result
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Int(v) => *v,
+            other => panic!("expected Int, got: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_two_session_transaction_visibility() {
+    // Run-owned table: unique per process and instant, never a fixed name.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let table = format!("test_rs_vis_{}_{nanos}", std::process::id());
+
+    // A writes with auto-commit off; B reads with auto-commit on, so every
+    // read by B is a fresh transaction. They are two physical CAS sessions.
+    let mut a = Client::connect(&test_dsn()).expect("connect A");
+    let mut b = Client::connect(&test_dsn()).expect("connect B");
+    a.execute(&format!("CREATE TABLE {table} (id INT PRIMARY KEY)"), &[])
+        .expect("create (table must not pre-exist)");
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        a.set_auto_commit(false);
+        a.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
+            .expect("A insert 1");
+        assert_eq!(marker_ids(&mut a, &table), vec![1], "A sees its own write");
+        assert_eq!(
+            marker_ids(&mut b, &table),
+            Vec::<i32>::new(),
+            "B saw uncommitted row"
+        );
+
+        a.commit().expect("A commit");
+        assert_eq!(
+            marker_ids(&mut b, &table),
+            vec![1],
+            "B must see the committed row once"
+        );
+
+        a.execute(&format!("INSERT INTO {table} VALUES (2)"), &[])
+            .expect("A insert 2");
+        assert_eq!(
+            marker_ids(&mut b, &table),
+            vec![1],
+            "B saw an uncommitted second row"
+        );
+        a.rollback().expect("A rollback");
+        assert_eq!(
+            marker_ids(&mut b, &table),
+            vec![1],
+            "B saw a rolled-back row"
+        );
+        assert_eq!(
+            marker_ids(&mut a, &table),
+            vec![1],
+            "A still works after rollback"
+        );
+    }));
+
+    // Clean up run-owned objects whether or not the assertions held.
+    a.set_auto_commit(true);
+    let _ = a.execute(&format!("DROP TABLE {table}"), &[]);
+    let _ = a.close();
+    let _ = b.close();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}

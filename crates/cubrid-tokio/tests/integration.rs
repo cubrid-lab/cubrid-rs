@@ -1194,3 +1194,99 @@ async fn test_async_last_insert_id_no_insert() {
 
     client.close().await.expect("close");
 }
+
+// ─── Two-session transaction visibility ──────────────────────────────────────
+
+async fn marker_ids(client: &mut Client, table: &str) -> Vec<i32> {
+    let result = client
+        .query(&format!("SELECT id FROM {table} ORDER BY id"), &[])
+        .await
+        .expect("select markers");
+    result
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Int(v) => *v,
+            other => panic!("expected Int, got: {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_two_session_transaction_visibility() {
+    // Run-owned table: unique per process and instant, never a fixed name.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let table = format!("test_async_vis_{}_{nanos}", std::process::id());
+
+    let mut owner = Client::connect(&test_dsn()).await.expect("connect owner");
+    owner
+        .execute(&format!("CREATE TABLE {table} (id INT PRIMARY KEY)"), &[])
+        .await
+        .expect("create (table must not pre-exist)");
+
+    // A writes with auto-commit off; B reads with auto-commit on, so every
+    // read by B is a fresh transaction. They are two physical CAS sessions.
+    // The body runs in its own task so a failed assertion cannot skip cleanup.
+    let body_table = table.clone();
+    let body = tokio::spawn(async move {
+        let table = body_table;
+        let mut a = Client::connect(&test_dsn()).await.expect("connect A");
+        let mut b = Client::connect(&test_dsn()).await.expect("connect B");
+
+        a.set_auto_commit(false);
+        a.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
+            .await
+            .expect("A insert 1");
+        assert_eq!(
+            marker_ids(&mut a, &table).await,
+            vec![1],
+            "A sees its own write"
+        );
+        assert_eq!(
+            marker_ids(&mut b, &table).await,
+            Vec::<i32>::new(),
+            "B saw uncommitted row"
+        );
+
+        a.commit().await.expect("A commit");
+        assert_eq!(
+            marker_ids(&mut b, &table).await,
+            vec![1],
+            "B must see the committed row once"
+        );
+
+        a.execute(&format!("INSERT INTO {table} VALUES (2)"), &[])
+            .await
+            .expect("A insert 2");
+        assert_eq!(
+            marker_ids(&mut b, &table).await,
+            vec![1],
+            "B saw an uncommitted second row"
+        );
+        a.rollback().await.expect("A rollback");
+        assert_eq!(
+            marker_ids(&mut b, &table).await,
+            vec![1],
+            "B saw a rolled-back row"
+        );
+        assert_eq!(
+            marker_ids(&mut a, &table).await,
+            vec![1],
+            "A still works after rollback"
+        );
+        let _ = a.close().await;
+        let _ = b.close().await;
+    });
+    let outcome = body.await;
+
+    // Clean up run-owned objects whether or not the assertions held.
+    let _ = owner.execute(&format!("DROP TABLE {table}"), &[]).await;
+    let _ = owner.close().await;
+    if let Err(err) = outcome {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
