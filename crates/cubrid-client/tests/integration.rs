@@ -1467,3 +1467,24 @@ fn test_two_session_transaction_visibility() {
     }
     cleanup.expect("drop run-owned table");
 }
+
+// ─── Session preservation ───────────────────────────────────────────────────
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_session_survives_commit_and_rollback() {
+    // A session variable lives exactly as long as the server session, so it
+    // shows that ending a transaction does not move us to another one.
+    let mut client = Client::connect(&test_dsn()).expect("connect");
+    client.set_auto_commit(false);
+    client
+        .execute("SET @rs_session = 42", &[])
+        .expect("set variable");
+    client.commit().expect("commit");
+    client.rollback().expect("rollback");
+    let rows = client
+        .query("SELECT CAST(@rs_session AS INT) FROM db_root", &[])
+        .expect("read variable");
+    assert_eq!(rows.rows[0][0], Value::Int(42));
+    client.close().expect("close");
+}

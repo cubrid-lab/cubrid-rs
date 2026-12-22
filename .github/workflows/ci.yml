@@ -76,6 +76,8 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Crates can be packaged and consumed
+        run: scripts/package_check.sh
 
   test:
     needs: impact

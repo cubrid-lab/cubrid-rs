@@ -1553,3 +1553,26 @@ async fn test_async_two_session_transaction_visibility() {
     }
     cleanup.expect("drop run-owned table");
 }
+
+// ─── Session preservation ───────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_session_survives_commit_and_rollback() {
+    // A session variable lives exactly as long as the server session, so it
+    // shows that ending a transaction does not move us to another one.
+    let mut client = Client::connect(&test_dsn()).await.expect("connect");
+    client.set_auto_commit(false);
+    client
+        .execute("SET @rs_session = 42", &[])
+        .await
+        .expect("set variable");
+    client.commit().await.expect("commit");
+    client.rollback().await.expect("rollback");
+    let rows = client
+        .query("SELECT CAST(@rs_session AS INT) FROM db_root", &[])
+        .await
+        .expect("read variable");
+    assert_eq!(rows.rows[0][0], Value::Int(42));
+    client.close().await.expect("close");
+}

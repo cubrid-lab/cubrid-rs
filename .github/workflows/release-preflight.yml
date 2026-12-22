@@ -1,0 +1,112 @@
+# Run on the exact commit that would be tagged, before tagging or publishing.
+# It publishes nothing. There is no docs-only shortcut: every job always runs,
+# and a lane that cannot reach CUBRID or executes no test fails.
+name: Release preflight
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full 40-character commit SHA of the release candidate
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    name: candidate packages (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, "1.85"]
+    steps:
+      - name: Require a full commit SHA
+        env:
+          SHA: ${{ inputs.sha }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Not a full commit SHA"; exit 1; }'
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - name: Server-less tests
+        run: |
+          set -euo pipefail
+          python3 scripts/check_msrv_sync.py
+          cargo +${{ matrix.toolchain }} test --workspace --all-features
+      - name: Package and build from a clean consumer
+        run: scripts/package_check.sh ${{ matrix.toolchain }} | tee -a "$GITHUB_STEP_SUMMARY"
+
+  live:
+    name: live (CUBRID ${{ matrix.cubrid-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cubrid-version: ["11.4", "11.2", "11.0"]
+    services:
+      cubrid:
+        image: cubrid/cubrid:${{ matrix.cubrid-version }}
+        env:
+          CUBRID_DB: testdb
+        ports:
+          - 33000:33000
+        options: >-
+          --health-cmd "csql -u dba testdb -c 'SELECT 1'"
+          --health-interval 15s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record and check the server identity
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          id=$(docker ps --filter "ancestor=cubrid/cubrid:${{ matrix.cubrid-version }}" -q | head -n 1)
+          [[ -n "$id" ]] || { echo "::error::CUBRID service container not found"; exit 1; }
+          rel=$(docker exec "$id" bash -lc 'cubrid_rel' | grep -m1 '^CUBRID')
+          digest=$(docker image inspect "cubrid/cubrid:${{ matrix.cubrid-version }}" --format '{{index .RepoDigests 0}}')
+          [[ "$rel" == "CUBRID ${{ matrix.cubrid-version }}."* ]] || { echo "::error::Expected CUBRID ${{ matrix.cubrid-version }}, got: $rel"; exit 1; }
+          printf 'Candidate: %s\nServer: %s\nImage: %s\nRust: %s\n' \
+            "$(git rev-parse HEAD)" "$rel" "$digest" "$(rustc --version)" | tee evidence/live.txt
+      - name: Live tests
+        env:
+          CUBRID_TEST_URL: "cubrid://dba:@localhost:33000/testdb"
+          CUBRID_DSN: "cubrid://dba:@localhost:33000/testdb"
+        run: |
+          set -euo pipefail
+          cargo test --workspace --no-fail-fast -- --ignored 2>&1 | tee evidence/live-tests.log
+      - name: Require executed tests
+        if: always()
+        run: |
+          set -euo pipefail
+          awk '/^test result:/ {p += $4; f += $6; i += $8}
+               END {printf "passed=%d failed=%d ignored=%d\n", p, f, i; exit !(p > 0 && f == 0 && i == 0)}' \
+            evidence/live-tests.log | tee -a evidence/live.txt
+          cat evidence/live.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: TLS (11.4 only)
+        if: matrix.cubrid-version == '11.4'
+        run: |
+          set -euo pipefail
+          id=$(docker ps --filter "ancestor=cubrid/cubrid:11.4" -q | head -n 1)
+          scripts/tls_broker.sh "$id" "$RUNNER_TEMP/tls"
+          export CUBRID_TLS_URL="cubrid://dba:@localhost:33000/testdb?ssl=true&ssl_ca=$RUNNER_TEMP/tls/ca.pem"
+          cargo test --workspace --all-features --test tls -- --ignored 2>&1 | tee evidence/tls-tests.log
+          passed=$(awk '/^test result: ok\./ {n += $4} END {print n + 0}' evidence/tls-tests.log)
+          echo "tls_passed=$passed" | tee -a evidence/live.txt "$GITHUB_STEP_SUMMARY"
+          [[ "$passed" -eq 2 ]] || { echo "::error::Expected the sync and Tokio TLS cases"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-evidence-${{ matrix.cubrid-version }}
+          path: evidence/
