@@ -98,6 +98,8 @@ pub enum Error {
 pub struct Client {
     conn: Option<Connection>,
     auto_commit: bool,
+    /// A statement was sent with auto-commit off and no COMMIT/ROLLBACK has completed since.
+    in_transaction: bool,
     proto_version: i32,
 }
 
@@ -161,6 +163,7 @@ impl Client {
         Ok(Client {
             conn: Some(conn),
             auto_commit: dsn.auto_commit,
+            in_transaction: false,
             proto_version: result.proto_version,
         })
     }
@@ -181,6 +184,7 @@ impl Client {
     /// ```
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, Error> {
         let auto_commit = self.auto_commit;
+        self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
         let conn = self.conn_mut()?;
 
@@ -223,6 +227,7 @@ impl Client {
     /// ```
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult, Error> {
         let auto_commit = self.auto_commit;
+        self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
         let conn = self.conn_mut()?;
 
@@ -354,6 +359,15 @@ impl Client {
         self.auto_commit
     }
 
+    /// Whether a transaction may be open on this session.
+    ///
+    /// True once a statement was sent with auto-commit off, until a COMMIT or
+    /// ROLLBACK completes. Conservative: it stays true if the outcome of such a
+    /// statement is unknown. Pools use it to decide whether a session is clean.
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
     /// Get the negotiated protocol version.
     pub fn proto_version(&self) -> i32 {
         self.proto_version
@@ -399,6 +413,7 @@ impl Client {
         // Parse simple response (CAS_INFO + response_code)
         let new_cas_info = parse_simple_response(&resp)?;
         conn.set_cas_info(new_cas_info);
+        self.in_transaction = false;
         Ok(())
     }
 
@@ -481,6 +496,7 @@ impl Statement {
             return client.execute(&self.sql, params);
         }
         let auto_commit = client.auto_commit;
+        client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
         let conn = client.conn_mut()?;
         let cas_info = conn.cas_info();
@@ -534,6 +550,7 @@ impl Statement {
             return client.query(&self.sql, params);
         }
         let auto_commit = client.auto_commit;
+        client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
         let conn = client.conn_mut()?;
         let cas_info = conn.cas_info();
@@ -1055,6 +1072,7 @@ mod tests {
         let mut client = Client {
             conn: Some(conn),
             auto_commit: true,
+            in_transaction: false,
             proto_version: 0,
         };
 

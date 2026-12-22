@@ -197,10 +197,7 @@ impl SyncPool {
         // Try to get an idle connection
         if let Some(client) = inner.idle.pop_front() {
             inner.active_count += 1;
-            return Ok(SyncPooledConnection {
-                client: Some(client),
-                pool: Arc::clone(&self.inner),
-            });
+            return Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)));
         }
 
         // Create a new connection if under max
@@ -211,10 +208,7 @@ impl SyncPool {
             // Drop lock before connecting
             drop(inner);
             match cubrid_client::Client::connect(&dsn) {
-                Ok(client) => Ok(SyncPooledConnection {
-                    client: Some(client),
-                    pool: Arc::clone(&self.inner),
-                }),
+                Ok(client) => Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner))),
                 Err(e) => {
                     // Decrement active count on failure
                     let mut inner = self.inner.lock().unwrap();
@@ -256,7 +250,19 @@ impl SyncPool {
 /// Derefs to `cubrid_client::Client` for transparent usage.
 pub struct SyncPooledConnection {
     client: Option<cubrid_client::Client>,
+    /// Auto-commit mode the session had when it was checked out; restored on return.
+    baseline_auto_commit: bool,
     pool: Arc<Mutex<SyncPoolInner>>,
+}
+
+impl SyncPooledConnection {
+    fn new(client: cubrid_client::Client, pool: Arc<Mutex<SyncPoolInner>>) -> Self {
+        Self {
+            baseline_auto_commit: client.auto_commit(),
+            client: Some(client),
+            pool,
+        }
+    }
 }
 
 impl Deref for SyncPooledConnection {
@@ -275,13 +281,16 @@ impl DerefMut for SyncPooledConnection {
 
 impl Drop for SyncPooledConnection {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
+        if let Some(mut client) = self.client.take() {
+            // Reset outside the pool lock: a rollback is a network round trip.
+            client.set_auto_commit(self.baseline_auto_commit);
+            let clean = !client.in_transaction() || client.rollback().is_ok();
             let mut inner = self.pool.lock().unwrap();
             inner.active_count -= 1;
-            if !inner.closed && !client.is_closed() {
+            if !inner.closed && clean && !client.is_closed() {
                 inner.idle.push_back(client);
             } else {
-                // Connection is dead or pool is closed — just drop it
+                // Dead, closed pool, or cleanliness unproven (failed rollback): discard
                 drop(client);
             }
         }
@@ -318,10 +327,7 @@ impl Reservation {
     fn into_lease(self, client: cubrid_tokio::Client) -> AsyncPooledConnection {
         let pool = Arc::clone(&self.pool);
         std::mem::forget(self);
-        AsyncPooledConnection {
-            client: Some(client),
-            pool,
-        }
+        AsyncPooledConnection::new(client, pool)
     }
 }
 
@@ -387,10 +393,7 @@ impl AsyncPool {
             // Try to get an idle connection
             if let Some(client) = inner.idle.pop_front() {
                 inner.active_count += 1;
-                return Ok(AsyncPooledConnection {
-                    client: Some(client),
-                    pool: Arc::clone(&self.inner),
-                });
+                return Ok(AsyncPooledConnection::new(client, Arc::clone(&self.inner)));
             }
 
             // Reserve a slot for a new connection if under max
@@ -445,7 +448,19 @@ impl AsyncPool {
 /// Derefs to `cubrid_tokio::Client` for transparent usage.
 pub struct AsyncPooledConnection {
     client: Option<cubrid_tokio::Client>,
+    /// Auto-commit mode the session had when it was checked out; restored on return.
+    baseline_auto_commit: bool,
     pool: Arc<Mutex<AsyncPoolInner>>,
+}
+
+impl AsyncPooledConnection {
+    fn new(client: cubrid_tokio::Client, pool: Arc<Mutex<AsyncPoolInner>>) -> Self {
+        Self {
+            baseline_auto_commit: client.auto_commit(),
+            client: Some(client),
+            pool,
+        }
+    }
 }
 
 impl Deref for AsyncPooledConnection {
@@ -464,13 +479,16 @@ impl DerefMut for AsyncPooledConnection {
 
 impl Drop for AsyncPooledConnection {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
+        if let Some(mut client) = self.client.take() {
+            client.set_auto_commit(self.baseline_auto_commit);
             let mut inner = lock_async(&self.pool);
             release_slot(&mut inner);
-            if !inner.closed && !client.is_closed() {
+            // `drop` cannot await a rollback, so a session that may hold an open
+            // transaction is discarded; closing its socket makes the server roll
+            // it back. Only sessions proven clean return to the pool.
+            if !inner.closed && !client.in_transaction() && !client.is_closed() {
                 inner.idle.push_back(client);
             }
-            // Otherwise the connection is dead or the pool is closed: drop it.
         }
     }
 }
