@@ -138,7 +138,9 @@ impl Client {
 
     /// Connect using a pre-parsed [`Dsn`].
     pub fn connect_with_dsn(dsn: &Dsn) -> Result<Self, Error> {
-        let mut conn = Connection::connect(dsn)?;
+        // Connect, redirect and open-database share one deadline.
+        let deadline = conn::deadline_after(dsn.timeout);
+        let mut conn = Connection::connect_to(&dsn.host, dsn.port, dsn.timeout, deadline)?;
 
         // Step 1: Broker handshake — send ClientInfoExchange (10 bytes)
         let exchange = handshake::write_client_info_exchange();
@@ -158,7 +160,7 @@ impl Client {
 
         // Step 3: If redirect_port > 0, reconnect to the CAS port
         if redirect_port > 0 {
-            conn = Connection::connect_to(&dsn.host, redirect_port as u16, dsn.timeout)?;
+            conn = Connection::connect_to(&dsn.host, redirect_port as u16, dsn.timeout, deadline)?;
         }
 
         // Step 4: Send OpenDatabase (628 bytes, unframed)
@@ -170,6 +172,7 @@ impl Client {
         let result = handshake::parse_open_database(&response_data)?;
 
         conn.set_cas_info(result.cas_info);
+        conn.end_handshake();
 
         Ok(Client {
             conn: Some(conn),
@@ -444,7 +447,8 @@ impl Client {
     }
 
     fn close_query_handle(&mut self, handle: i32) {
-        if let Some(conn) = self.conn.as_mut() {
+        // Never on a retired session: see `conn_mut`.
+        if let Ok(conn) = self.conn_mut() {
             let cas_info = conn.cas_info();
             let req = request::write_close_req_handle(handle, &cas_info);
             // Best-effort: ignore errors during cleanup
@@ -857,7 +861,8 @@ mod tests {
             rest.len()
         });
         let mut conn =
-            Connection::connect_to("127.0.0.1", port, std::time::Duration::from_secs(5)).unwrap();
+            Connection::connect_to("127.0.0.1", port, std::time::Duration::from_secs(5), None)
+                .unwrap();
         assert!(conn.recv_framed().is_err());
         let mut client = Client {
             conn: Some(conn),

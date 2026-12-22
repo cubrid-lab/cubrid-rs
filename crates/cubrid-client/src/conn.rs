@@ -5,11 +5,12 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cubrid_protocol::constants::SIZE_CAS_INFO;
 use cubrid_protocol::frame::{checked_frame_len, FRAME_PREALLOC_LIMIT};
 
+#[cfg(test)]
 use crate::dsn::Dsn;
 use crate::Error;
 
@@ -18,21 +19,85 @@ pub(crate) struct Connection {
     stream: TcpStream,
     cas_info: [u8; SIZE_CAS_INFO],
     broken: bool,
+    /// Budget for one request/response exchange; zero means unbounded.
+    timeout: Duration,
+    /// End of the exchange (or handshake) in progress.
+    deadline: Option<Instant>,
+}
+
+/// The instant `timeout` from now, or `None` when unbounded.
+pub(crate) fn deadline_after(timeout: Duration) -> Option<Instant> {
+    if timeout.is_zero() {
+        None
+    } else {
+        Instant::now().checked_add(timeout)
+    }
+}
+
+fn timed_out() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "CAS request timed out")
+}
+
+/// Time left until `deadline`, as a socket timeout.
+fn remaining(deadline: Option<Instant>) -> std::io::Result<Option<Duration>> {
+    match deadline {
+        None => Ok(None),
+        Some(end) => match end.checked_duration_since(Instant::now()) {
+            Some(left) if !left.is_zero() => Ok(Some(left)),
+            _ => Err(timed_out()),
+        },
+    }
+}
+
+/// A socket whose every call is limited to the time left until `deadline`, so a
+/// peer that trickles bytes cannot extend an exchange beyond it.
+struct Bounded<'a> {
+    stream: &'a TcpStream,
+    deadline: Option<Instant>,
+}
+
+/// Platforms report an expired socket timeout as `WouldBlock` or `TimedOut`.
+fn normalize(err: std::io::Error) -> std::io::Error {
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        timed_out()
+    } else {
+        err
+    }
+}
+
+impl Read for Bounded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(remaining(self.deadline)?)?;
+        self.stream.read(buf).map_err(normalize)
+    }
+}
+
+impl Write for Bounded<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(remaining(self.deadline)?)?;
+        self.stream.write(buf).map_err(normalize)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 impl Connection {
-    /// Connect to the broker using DSN settings.
-    pub fn connect(dsn: &Dsn) -> Result<Self, Error> {
-        Self::connect_to(&dsn.host, dsn.port, dsn.timeout)
-    }
-
-    /// Connect to a specific host:port with timeout.
-    pub fn connect_to(host: &str, port: u16, timeout: Duration) -> Result<Self, Error> {
+    /// Connect to a specific host:port, finishing by `deadline`.
+    ///
+    /// The deadline stays in force for the exchanges that follow until
+    /// [`Connection::end_handshake`], so connect and handshake share one budget.
+    pub fn connect_to(
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<Self, Error> {
         let addr = format!("{host}:{port}");
-        let stream = if timeout.is_zero() {
-            TcpStream::connect(&addr)?
-        } else {
-            TcpStream::connect_timeout(
+        let stream = match remaining(deadline)? {
+            None => TcpStream::connect(&addr)?,
+            Some(left) => TcpStream::connect_timeout(
                 &addr.parse::<std::net::SocketAddr>().or_else(|_| {
                     // Resolve hostname
                     use std::net::ToSocketAddrs;
@@ -43,15 +108,9 @@ impl Connection {
                         )
                     })
                 })?,
-                timeout,
-            )?
+                left,
+            )?,
         };
-
-        // Set read/write timeouts
-        if !timeout.is_zero() {
-            stream.set_read_timeout(Some(timeout))?;
-            stream.set_write_timeout(Some(timeout))?;
-        }
 
         // Disable Nagle's algorithm for low latency
         stream.set_nodelay(true)?;
@@ -60,7 +119,21 @@ impl Connection {
             stream,
             cas_info: [0u8; SIZE_CAS_INFO],
             broken: false,
+            timeout,
+            deadline,
         })
+    }
+
+    /// The handshake is over: later exchanges each get their own budget.
+    pub fn end_handshake(&mut self) {
+        self.deadline = None;
+    }
+
+    fn bounded(&self, deadline: Option<Instant>) -> Bounded<'_> {
+        Bounded {
+            stream: &self.stream,
+            deadline,
+        }
     }
 
     /// Get current CAS info.
@@ -75,25 +148,33 @@ impl Connection {
 
     /// Write raw bytes to the socket (no framing).
     pub fn write_raw(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.stream.write_all(data)?;
-        self.stream.flush()?;
-        Ok(())
+        self.write_request(data)
     }
 
     /// Read exactly `n` bytes from the socket.
     pub fn read_exact_bytes(&mut self, n: usize) -> Result<Vec<u8>, Error> {
         let mut buf = vec![0u8; n];
-        self.stream.read_exact(&mut buf)?;
+        let result = self.bounded(self.deadline).read_exact(&mut buf);
+        self.broken |= result.is_err();
+        result?;
         Ok(buf)
     }
 
-    /// Send a framed request.
+    /// Send a framed request and start the budget of its exchange.
     ///
     /// The request bytes already contain the `[DATA_LENGTH][CAS_INFO][body]` framing
     /// built by `PacketWriter::build_request`.
     pub fn send_framed(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.stream.write_all(data)?;
-        self.stream.flush()?;
+        self.write_request(data)
+    }
+
+    fn write_request(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.deadline = self.deadline.or_else(|| deadline_after(self.timeout));
+        let mut io = self.bounded(self.deadline);
+        let result = io.write_all(data).and_then(|()| io.flush());
+        // A partly written request leaves the stream unusable.
+        self.broken |= result.is_err();
+        result?;
         Ok(())
     }
 
@@ -108,22 +189,25 @@ impl Connection {
     /// the stream at an unknown position, so the connection is marked broken and
     /// the client must not reuse it.
     pub fn recv_framed(&mut self) -> Result<Vec<u8>, Error> {
-        let result = self.read_frame();
+        let deadline = self
+            .deadline
+            .take()
+            .or_else(|| deadline_after(self.timeout));
+        let result = self.read_frame(deadline);
         if result.is_err() {
             self.broken = true;
         }
         result
     }
 
-    fn read_frame(&mut self) -> Result<Vec<u8>, Error> {
+    fn read_frame(&mut self, deadline: Option<Instant>) -> Result<Vec<u8>, Error> {
+        let mut io = self.bounded(deadline);
         let mut len_buf = [0u8; 4];
-        self.stream.read_exact(&mut len_buf)?;
+        io.read_exact(&mut len_buf)?;
         let total_len = checked_frame_len(u32::from_be_bytes(len_buf))?;
 
         let mut data = Vec::with_capacity(total_len.min(FRAME_PREALLOC_LIMIT));
-        (&mut self.stream)
-            .take(total_len as u64)
-            .read_to_end(&mut data)?;
+        (&mut io).take(total_len as u64).read_to_end(&mut data)?;
         if data.len() != total_len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -143,9 +227,10 @@ impl Connection {
     }
 
     /// Write data and close the connection (best-effort).
-    pub fn write_and_close(mut self, data: &[u8]) -> Result<(), Error> {
-        let _ = self.stream.write_all(data);
-        let _ = self.stream.flush();
+    pub fn write_and_close(self, data: &[u8]) -> Result<(), Error> {
+        let mut io = self.bounded(deadline_after(self.timeout));
+        let _ = io.write_all(data);
+        let _ = io.flush();
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
         Ok(())
     }
@@ -166,7 +251,10 @@ mod tests {
     #[test]
     fn test_connect_to_invalid_host() {
         // Test that connection to a non-existent host fails
-        let result = Connection::connect_to("192.0.2.1", 33000, Duration::from_millis(100));
+        let result = {
+            let timeout = Duration::from_millis(100);
+            Connection::connect_to("192.0.2.1", 33000, timeout, deadline_after(timeout))
+        };
         assert!(result.is_err());
     }
 
@@ -188,7 +276,7 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             let _ = sock.write_all(&bytes);
         });
-        Connection::connect_to("127.0.0.1", port, Duration::from_secs(5)).unwrap()
+        Connection::connect_to("127.0.0.1", port, Duration::from_secs(5), None).unwrap()
     }
 
     fn frame(len: u32, body: &[u8]) -> Vec<u8> {

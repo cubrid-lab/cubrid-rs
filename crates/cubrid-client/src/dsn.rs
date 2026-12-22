@@ -23,7 +23,12 @@ pub struct Dsn {
     pub password: String,
     /// Auto-commit mode (default: true).
     pub auto_commit: bool,
-    /// Connection timeout (default: 30s).
+    /// Deadline (default: 30s; zero means unbounded). It bounds connect plus
+    /// handshake as a whole, and each later request/response exchange: execute,
+    /// each fetch, commit, rollback and cleanup. A query that fetches several
+    /// batches may take longer in total. Expiry is reported as an I/O error of
+    /// kind `TimedOut`; the session is then retired and nothing is replayed.
+    /// Raise it for statements that legitimately run longer.
     pub timeout: Duration,
 }
 
