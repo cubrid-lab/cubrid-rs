@@ -315,3 +315,125 @@ async fn test_async_pool_query_with_params() {
     drop(conn);
     pool.close().await;
 }
+
+// ─── Session isolation between borrowers ─────────────────────────────────────
+
+/// Unique table name so parallel or repeated runs never collide.
+fn unique_table(tag: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("pool_iso_{tag}_{}_{nanos}", std::process::id())
+}
+
+fn count_rows(client: &mut cubrid_client::Client, table: &str) -> i64 {
+    let result = client
+        .query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+        .unwrap();
+    match &result.rows[0][0] {
+        Value::Int(v) => i64::from(*v),
+        Value::Long(v) => *v,
+        other => panic!("unexpected COUNT type: {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_sync_pool_does_not_leak_open_transaction() {
+    let dsn = get_dsn();
+    let table = unique_table("sync");
+    let mut observer = cubrid_client::Client::connect(&dsn).unwrap();
+    observer
+        .execute(&format!("CREATE TABLE {table} (id INT)"), &[])
+        .unwrap();
+
+    let pool = SyncPool::new(PoolConfig::new(&dsn).max_size(1).min_idle(1)).unwrap();
+    {
+        let mut a = pool.get().unwrap();
+        a.set_auto_commit(false);
+        a.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
+            .unwrap();
+    } // dropped with an open transaction
+
+    let mut b = pool.get().unwrap();
+    assert!(
+        b.auto_commit(),
+        "borrower B must start in the baseline autocommit mode"
+    );
+    assert!(!b.in_transaction());
+    assert_eq!(
+        count_rows(&mut b, &table),
+        0,
+        "B inherited A's uncommitted row"
+    );
+    drop(b);
+    assert_eq!(
+        count_rows(&mut observer, &table),
+        0,
+        "A's uncommitted row was committed by the pool"
+    );
+
+    observer
+        .execute(&format!("DROP TABLE {table}"), &[])
+        .unwrap();
+    pool.close();
+}
+
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_pool_does_not_leak_open_transaction() {
+    let dsn = get_dsn();
+    let table = unique_table("async");
+    let mut observer = cubrid_tokio::Client::connect(&dsn).await.unwrap();
+    observer
+        .execute(&format!("CREATE TABLE {table} (id INT)"), &[])
+        .await
+        .unwrap();
+
+    let pool = AsyncPool::new(PoolConfig::new(&dsn).max_size(1).min_idle(1))
+        .await
+        .unwrap();
+    {
+        let mut a = pool.get().await.unwrap();
+        a.set_auto_commit(false);
+        a.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
+            .await
+            .unwrap();
+    } // dropped with an open transaction
+
+    let count = |rows: cubrid_tokio::QueryResult| match &rows.rows[0][0] {
+        Value::Int(v) => i64::from(*v),
+        Value::Long(v) => *v,
+        other => panic!("unexpected COUNT type: {other:?}"),
+    };
+    let mut b = pool.get().await.unwrap();
+    assert!(
+        b.auto_commit(),
+        "borrower B must start in the baseline autocommit mode"
+    );
+    assert!(!b.in_transaction());
+    let seen = count(
+        b.query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            .await
+            .unwrap(),
+    );
+    assert_eq!(seen, 0, "B inherited A's uncommitted row");
+    drop(b);
+    let committed = count(
+        observer
+            .query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        committed, 0,
+        "A's uncommitted row was committed by the pool"
+    );
+
+    observer
+        .execute(&format!("DROP TABLE {table}"), &[])
+        .await
+        .unwrap();
+    pool.close().await;
+}
