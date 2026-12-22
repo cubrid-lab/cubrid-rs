@@ -53,7 +53,7 @@ Transport-independent `cubrid-protocol` handles bounded framing and codecs. `cub
 
 ## Decisions still blocking full sign-off
 
-Choose shared versus independent crate versioning (currently workspace 0.1.0); verify MSRV 1.75 versus CI; #30, #33, #34, #37. Verify actual inter-crate version/path publish constraints before any 1.0.
+Choose shared versus independent crate versioning (currently workspace 0.1.0); MSRV is 1.85 and CI-verified (#33); #30, #33, #34, #37. Verify actual inter-crate version/path publish constraints before any 1.0.
 
 These are outstanding verifications, not proof of failure. Existing code and currently declared support are not silently reclassified as unsupported merely because a test is absent.
 
