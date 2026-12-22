@@ -34,6 +34,10 @@ mod enabled {
             Err(error) => error,
         };
         let clear = peer.clear_bytes();
+        assert!(
+            clear.starts_with(b"CUBRS"),
+            "the capture saw the connection"
+        );
         let leaked = clear
             .windows(PASSWORD.len())
             .any(|w| w == PASSWORD.as_bytes());
@@ -99,6 +103,30 @@ mod enabled {
                 Err(other) => panic!("unexpected error {other:?}"),
                 Ok(_) => panic!("connected without trust roots"),
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_blocking_ca_file_does_not_stall_the_runtime() {
+        // A FIFO with no writer blocks whoever opens it.
+        let fifo = std::env::temp_dir().join(format!("cubrid-ca-fifo-{}", std::process::id()));
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.expect("mkfifo").success());
+        let dsn = format!(
+            "cubrid://dba:@127.0.0.1:9/testdb?timeout=1&ssl=true&ssl_ca={}",
+            fifo.display()
+        );
+        // On this single-threaded runtime the deadline can only fire if the
+        // read happens elsewhere.
+        let result = Client::connect(&dsn).await;
+        // Release the blocked reader so the runtime can shut down.
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+        let _ = std::fs::remove_file(&fifo);
+        match result {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+            Err(other) => panic!("expected a timeout, got {other:?}"),
+            Ok(_) => panic!("connected without trust roots"),
         }
     }
 

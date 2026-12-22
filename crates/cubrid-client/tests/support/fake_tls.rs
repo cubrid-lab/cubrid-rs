@@ -35,7 +35,7 @@ pub fn fixture(name: &str) -> String {
 
 pub struct Peer {
     pub port: u16,
-    /// Every byte the client sent outside TLS.
+    /// Every byte the client put on the wire, as read below TLS.
     clear: mpsc::Receiver<Vec<u8>>,
 }
 
@@ -63,6 +63,30 @@ pub fn start(broker: Broker) -> Peer {
         let _ = tx.send(serve(&mut sock, broker));
     });
     Peer { port, clear }
+}
+
+/// The broker's socket, remembering everything that arrives on it.
+struct Tap {
+    sock: TcpStream,
+    seen: Vec<u8>,
+}
+
+impl Read for Tap {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.sock.read(buf)?;
+        self.seen.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl Write for Tap {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
+    }
 }
 
 fn drain(sock: &mut TcpStream, mut seen: Vec<u8>) -> Vec<u8> {
@@ -108,11 +132,17 @@ fn serve(sock: &mut TcpStream, broker: Broker) -> Vec<u8> {
         .with_single_cert(certs, key)
         .unwrap();
     let session = rustls::ServerConnection::new(Arc::new(config)).unwrap();
-    let mut tls = rustls::StreamOwned::new(session, sock.try_clone().unwrap());
+    let tap = Tap {
+        sock: sock.try_clone().unwrap(),
+        seen,
+    };
+    let mut tls = rustls::StreamOwned::new(session, tap);
 
     let mut open_db = [0u8; 628];
     if tls.read_exact(&mut open_db).is_err() {
-        return seen; // the client refused the certificate
+        // The client refused the certificate. Keep whatever else it sends.
+        let _ = tls.sock.sock.shutdown(std::net::Shutdown::Write);
+        return drain(&mut tls.sock.sock, tls.sock.seen);
     }
     let password = &open_db[64..64 + PASSWORD.len()];
     assert_eq!(
@@ -137,5 +167,5 @@ fn serve(sock: &mut TcpStream, broker: Broker) -> Vec<u8> {
     }
     let mut rest = Vec::new();
     let _ = tls.read_to_end(&mut rest);
-    seen
+    tls.sock.seen
 }

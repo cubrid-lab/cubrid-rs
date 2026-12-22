@@ -154,11 +154,17 @@ impl Client {
             ));
         }
         // Load the trust roots before touching the network.
+        // Reading `ssl_ca` can block (slow disk, FIFO): keep it off the executor,
+        // where the connect deadline can still interrupt the wait.
         #[cfg(feature = "tls")]
-        let tls = dsn
-            .ssl
-            .then(|| cubrid_client::tls::client_config(dsn))
-            .transpose()?;
+        let tls = if dsn.ssl {
+            let dsn = dsn.clone();
+            let loaded =
+                tokio::task::spawn_blocking(move || cubrid_client::tls::client_config(&dsn));
+            Some(loaded.await.map_err(std::io::Error::other)??)
+        } else {
+            None
+        };
 
         let mut conn = AsyncConnection::connect(&dsn.host, dsn.port, dsn.timeout).await?;
 

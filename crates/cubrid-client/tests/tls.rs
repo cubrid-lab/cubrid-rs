@@ -31,6 +31,10 @@ mod enabled {
             Err(error) => error,
         };
         let clear = peer.clear_bytes();
+        assert!(
+            clear.starts_with(b"CUBRS"),
+            "the capture saw the connection"
+        );
         let leaked = clear
             .windows(PASSWORD.len())
             .any(|w| w == PASSWORD.as_bytes());
