@@ -196,12 +196,16 @@ compiler) and `webpki-roots`; it links no CUBRID library.
 
 ## Type Mapping
 
-Result cells and parameters are `cubrid_protocol::value::Value`.
+Result cells and parameters are `cubrid_protocol::value::Value`. The table shows
+how **results** are decoded. Parameters are bound by variant, not by the original
+column type: `Bool` as `SMALLINT`, `String` (including `NUMERIC` text) as `STRING`,
+`Bytes` (including a decoded `CLOB` or collection) as `VARBIT`, and the other
+variants as the type of the same name.
 
 | CUBRID | `Value` variant | Notes |
 |:---|:---|:---|
 | `NULL` | `Null` | |
-| — | `Bool` | parameter only; sent as `SMALLINT` 0/1 |
+| — | `Bool` | never returned |
 | `SMALLINT` | `Short(i16)` | |
 | `INTEGER` | `Int(i32)` | |
 | `BIGINT` | `Long(i64)` | |
@@ -211,7 +215,7 @@ Result cells and parameters are `cubrid_protocol::value::Value`.
 | `NUMERIC` | `String` | decimal text, so no precision is lost |
 | `DATE` | `Date { year, month, day }` | |
 | `TIME` | `Time { hour, minute, second }` | |
-| `DATETIME` | `Datetime { .., ms }` | |
+| `DATETIME` | `Datetime { ms, .. }` | |
 | `TIMESTAMP` | `Timestamp { .. }` | |
 | `BIT`, `VARBIT` | `Bytes` | |
 | `BLOB`, `CLOB` | `Bytes` | the raw value as received; no LOB API |

@@ -5,8 +5,10 @@ are incremental 0.x releases; there is no 1.0 target or date.
 
 ## Implemented and tested
 
-Each item has tests that run in CI; live behaviour is verified on CUBRID 11.4, and
-on 11.2 and 11.0 by the release preflight.
+Each item has tests that run in CI. Where a live suite covers it, it runs on
+CUBRID 11.4 (and on 11.2 and 11.0 in the release preflight). Failure paths such as
+hostile frames, stalls and pool cancellation are covered only offline, against
+in-process peers.
 
 - CAS protocol codec with bounded frames and element counts (#59), fuzzed (#76).
 - Sync and Tokio clients: server-side parameter binding (#73), statement ownership
@@ -21,7 +23,7 @@ on 11.2 and 11.0 by the release preflight.
 
 - LOB, collection and OID APIs: these values are returned as raw bytes.
 - A `Transaction` or borrowed `Statement` type; `Drop` does not close a statement.
-- Brokers that redirect to another port (non-Linux).
+- Brokers that redirect to another port (untested on all platforms).
 - CUBRID versions other than 11.0, 11.2 and 11.4.
 
 ## Next, in dependency order
