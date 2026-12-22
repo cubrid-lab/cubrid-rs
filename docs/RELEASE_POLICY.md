@@ -72,7 +72,7 @@ Release automation may prepare a candidate PR, but **must not skip the review, r
 
 **Scope:** This is a policy requirement. Existing green CI runs are not reclassified as complete integration evidence. Implementation of new CI jobs, server provisioning and tests must be separately reviewed. No automatic 1.0 release is authorized by this document.
 
-**Rust-specific current evidence:** `.github/workflows/ci.yml` runs `cargo test --workspace -- --ignored` with live CUBRID `11.0` and `11.2`; separately `cargo test --workspace --lib` on Rust stable and 1.85. For releases, verify ignored tests are truly live and non-vacuous and cover each published crate's advertised behavior. Expand the release matrix to all claimed CUBRID versions, run MSRV and async/pool cancellation and connection-lifecycle assertions, and test packaged crates in registry dependency order. Do not treat Rust `cubrid-client` as the same package as npm `cubrid-client`.
+**Rust-specific current evidence:** `.github/workflows/ci.yml` runs `cargo test --workspace -- --ignored` with live CUBRID `11.4` (older `11.0`/`11.2` only via the manually dispatched `CUBRID compatibility` workflow); separately `cargo test --workspace --lib` on Rust stable and 1.85. For releases, verify ignored tests are truly live and non-vacuous and cover each published crate's advertised behavior. Expand the release matrix to all claimed CUBRID versions, run MSRV and async/pool cancellation and connection-lifecycle assertions, and test packaged crates in registry dependency order. Do not treat Rust `cubrid-client` as the same package as npm `cubrid-client`.
 
 Related design [#34](https://github.com/cubrid-lab/cubrid-rs/issues/34) and MSRV [#33](https://github.com/cubrid-lab/cubrid-rs/issues/33).
 
