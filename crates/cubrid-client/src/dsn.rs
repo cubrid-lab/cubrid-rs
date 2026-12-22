@@ -87,11 +87,11 @@ impl Dsn {
         if let Some(user_info) = user_part {
             match user_info.find(':') {
                 Some(pos) => {
-                    result.user = percent_decode(&user_info[..pos]);
-                    result.password = percent_decode(&user_info[pos + 1..]);
+                    result.user = percent_decode(&user_info[..pos], "user")?;
+                    result.password = percent_decode(&user_info[pos + 1..], "password")?;
                 }
                 None => {
-                    result.user = percent_decode(user_info);
+                    result.user = percent_decode(user_info, "user")?;
                 }
             }
         }
@@ -167,25 +167,29 @@ impl Dsn {
     }
 }
 
-/// Simple percent-decode (handles %XX sequences).
-fn percent_decode(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
+/// Percent-decode one DSN component (handles %XX sequences).
+///
+/// Decoded bytes are collected first and then read as UTF-8, because a
+/// percent-encoded non-ASCII character spans several bytes. Pushing each byte
+/// as a `char` would read it as Latin-1 and change the text. The error names
+/// only the field, never its value, since the component may be a password.
+fn percent_decode(s: &str, field: &str) -> Result<String, String> {
     let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) =
-                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
-            {
-                result.push(byte as char);
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                decoded.push(byte);
                 i += 3;
                 continue;
             }
         }
-        result.push(bytes[i] as char);
+        decoded.push(bytes[i]);
         i += 1;
     }
-    result
+    String::from_utf8(decoded).map_err(|_| format!("invalid {field} in DSN: not valid UTF-8"))
 }
 
 #[cfg(test)]
@@ -278,6 +282,34 @@ mod tests {
         assert_eq!(dsn.password, "p@ss");
     }
 
+    // A percent-encoded non-ASCII credential is the UTF-8 bytes of the text,
+    // so the decoded bytes must be read as UTF-8, not one Latin-1 char per byte.
+    #[test]
+    fn test_parse_percent_encoded_utf8_credentials() {
+        let dsn =
+            Dsn::parse("cubrid://%EC%82%AC%EC%9A%A9%EC%9E%90:%EC%95%94%ED%98%B8@localhost/db")
+                .unwrap();
+        assert_eq!(dsn.user, "사용자");
+        assert_eq!(dsn.password, "암호");
+    }
+
+    // A non-ASCII credential typed directly in the DSN must be kept as written.
+    #[test]
+    fn test_parse_raw_utf8_credentials() {
+        let dsn = Dsn::parse("cubrid://사용자:pässwörd@localhost/db").unwrap();
+        assert_eq!(dsn.user, "사용자");
+        assert_eq!(dsn.password, "pässwörd");
+    }
+
+    // Bytes that are not valid UTF-8 cannot be a credential string. Parsing
+    // fails instead of guessing, and the error does not repeat the credential.
+    #[test]
+    fn test_parse_invalid_utf8_credential_is_rejected_without_echo() {
+        let err = Dsn::parse("cubrid://dba:secret%FF@localhost/db").unwrap_err();
+        assert!(!err.contains("secret"), "error leaked the password: {err}");
+        assert!(!err.contains("%FF"), "error leaked the password: {err}");
+    }
+
     #[test]
     fn test_parse_custom_port() {
         let dsn = Dsn::parse("cubrid://dba@localhost:44000/mydb").unwrap();
@@ -339,10 +371,18 @@ mod tests {
 
     #[test]
     fn test_percent_decode() {
-        assert_eq!(percent_decode("hello%20world"), "hello world");
-        assert_eq!(percent_decode("100%25"), "100%");
-        assert_eq!(percent_decode("no_encoding"), "no_encoding");
-        assert_eq!(percent_decode(""), "");
+        assert_eq!(
+            percent_decode("hello%20world", "user").unwrap(),
+            "hello world"
+        );
+        assert_eq!(percent_decode("100%25", "user").unwrap(), "100%");
+        assert_eq!(
+            percent_decode("no_encoding", "user").unwrap(),
+            "no_encoding"
+        );
+        assert_eq!(percent_decode("", "user").unwrap(), "");
+        assert_eq!(percent_decode("%EC%95%88", "user").unwrap(), "안");
+        assert!(percent_decode("%FF", "user").is_err());
     }
 
     #[test]
