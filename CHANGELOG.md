@@ -6,7 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- Oversized or truncated CAS response frames are rejected and close the client (#59).
+- `AsyncPool` no longer loses capacity when a `get` is cancelled or a lease is closed (#60).
+- Pools reset or discard sessions with open transactions before reuse (#61).
+- A cancelled Tokio request retires its session (#62).
+- A prepared statement is refused on any client but its own (#63).
+- Non-ASCII DSN credentials are decoded as UTF-8 (#82).
+
+### Deprecated
+- Sync `Statement::query`, which always fails; use `Statement::query_with`.
+
 ### Changed
+- Query parameters are bound server-side instead of being interpolated into SQL (#73).
+- The minimum supported Rust version is 1.85 (#33).
 - The DSN `timeout` (default 30s, `0` = unbounded) is now a total deadline: one
   for connect plus handshake, and one for each request/response exchange. The
   Tokio client previously bounded only the TCP connect, so statements longer than

@@ -110,6 +110,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Prepared statements
+
+| Call (sync and Tokio) | Binding | Notes |
+|:---|:---|:---|
+| `client.query/execute(sql, &[])` | none | one PrepareAndExecute request |
+| `client.query/execute(sql, params)` | server-side | prepare, execute, close |
+| `client.prepare(sql)` | — | returns a `Statement` |
+| `stmt.query_with/execute(&mut client, params)` | server-side | reusable |
+| `stmt.close(&mut client)` | — | releases the server handle; repeating it is a no-op |
+
+A `Statement` belongs to the client that prepared it; any other client is refused
+before anything is sent. `Drop` does not close the server handle. If the session
+is retired (timeout, cancellation, framing error) its statements return
+`ConnectionClosed`; prepare again on a new client. The parameter count must match,
+and empty byte strings are rejected because the server reads them as NULL.
+Sync `Statement::query` is deprecated and always fails: use `query_with`.
+
 ## DSN Format
 
 ```text
