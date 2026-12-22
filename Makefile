@@ -1,4 +1,4 @@
-.PHONY: build test lint fmt check clippy audit clean integration changelog doctor
+.PHONY: build test lint fmt check clippy audit clean integration doctor
 
 # Build all crates
 build:
@@ -42,10 +42,6 @@ audit:
 clean:
 	cargo clean
 
-# Generate changelog (requires git-cliff)
-changelog:
-	@which git-cliff > /dev/null 2>&1 && git-cliff -o CHANGELOG.md || echo "git-cliff not installed, skipping"
-
 # Doctor check
 doctor:
 	@echo "=== Rust Environment ==="
@@ -55,4 +51,3 @@ doctor:
 	@echo "=== Tools ==="
 	@which cargo-tarpaulin > /dev/null 2>&1 && echo "✓ cargo-tarpaulin" || echo "✗ cargo-tarpaulin (optional: cargo install cargo-tarpaulin)"
 	@which cargo-audit > /dev/null 2>&1 && echo "✓ cargo-audit" || echo "✗ cargo-audit (optional: cargo install cargo-audit)"
-	@which git-cliff > /dev/null 2>&1 && echo "✓ git-cliff" || echo "✗ git-cliff (optional)"

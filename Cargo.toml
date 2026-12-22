@@ -26,7 +26,6 @@ cubrid-tokio = { path = "crates/cubrid-tokio", version = "0.1.0" }
 thiserror = "2"
 bytes = "1"
 tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", "macros", "sync", "time"] }
-tracing = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"

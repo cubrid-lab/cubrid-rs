@@ -188,6 +188,38 @@ tests; separate `tests/` integration cases run only when appropriate.
 passed; run `cargo test --workspace -- --ignored` with a real database and
 report that evidence separately. No additional agent-specific test gate.
 
+## Temporary tooling
+
+Prefer running a one-off step by hand over committing it. Commit a temporary
+script, migration, debug helper or repair workflow only when it must be reviewed
+or repeated, and do not give one-off work a permanent CI job or a large test suite
+unless the risk warrants it.
+
+State next to it (PR description or adjacent document):
+
+- [ ] purpose
+- [ ] owner and the open issue in this repository that tracks it
+- [ ] the event that ends it, or when to review it
+- [ ] evidence to keep, and what cleanup removes
+
+When that event happens, the owner records a retain-or-remove decision in the
+tracking issue, after checking callers, tests, build, CI, published artifacts and
+compatibility. Release tooling, compatibility paths, reproducible tests, offline
+test peers and diagnostic utilities that are in use are not temporary.
+
+**Worked example: the release body repair tool**
+
+| | |
+|:---|:---|
+| Files | `scripts/reconcile_historical_release_bodies.py`, its test, its step in `sync-release-notes.yml`, `docs/HISTORICAL_RELEASE_BODY_REPAIRS.md` |
+| Affects | GitHub Release bodies only; no crate or API |
+| Purpose | guarded, body-only correction of an already published release note |
+| Review event | the proposed v0.1.0 correction in `docs/RELEASE_PROVENANCE.md` is applied or declined (owner: repository maintainer) |
+| Keep | the audit record and the released note sources |
+| Check first | `python3 -m unittest discover -s scripts`, and that the note quality lint does not import it |
+
+---
+
 ## Reporting Issues
 
 When reporting bugs, include:
