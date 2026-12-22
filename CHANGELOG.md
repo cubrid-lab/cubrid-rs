@@ -35,6 +35,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [0.1.0] - 2026-03-16
 
+Source tag only (not on crates.io). Some entries below overstate the tag; see
+[docs/RELEASE_PROVENANCE.md](docs/RELEASE_PROVENANCE.md).
+
 ### Added
 - Initial project scaffolding
 - Pure Rust async CUBRID database driver

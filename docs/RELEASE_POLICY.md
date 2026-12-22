@@ -108,3 +108,15 @@ Publish in dependency order: `cubrid-protocol`, `cubrid-client`, `cubrid-tokio`,
 `cubrid-pool`. Release notes link the preflight run and name, per crate, the CUBRID
 versions that run covered. A version not in that run is stated as unverified.
 The preflight publishes nothing and changes no version.
+
+## Workflow and job names
+
+`ci.yml` runs tests; `release-preflight.yml` verifies a candidate. If added later:
+`release-please.yml` prepares release PRs, `publish.yml` publishes crates and
+`docs.yml` deploys a site. Production publication uses job `publish-production`
+with environment `production`; a test publication uses `publish-test` with `test`.
+Renaming an active publisher updates dependent job IDs, scripts, tests, docs,
+environment protections and any registry trusted-publisher identity together.
+No publisher exists today.
+
+Claims already published are audited in [RELEASE_PROVENANCE.md](RELEASE_PROVENANCE.md).
