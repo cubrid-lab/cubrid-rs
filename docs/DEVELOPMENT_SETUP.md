@@ -22,6 +22,18 @@ cargo build --workspace
 
 The library workspace does not commit a root `Cargo.lock` on inspected main; Cargo may resolve dependency versions on each checkout. Do not add a lockfile or pin toolchain automatically before the separate decision about MSRV, crate publication and reproducible library testing. CI tooling and a source build are **not** a crates.io publish/install guarantee.
 
+## Decoder fuzzing
+
+`crates/cubrid-protocol/tests/fuzz_decoding.rs` mutates valid replies (every truncation,
+extreme integers at every offset, then seeded random edits) with no extra
+dependencies. It runs in `cargo test` with 20,000 random inputs; for a longer run:
+
+```sh
+FUZZ_ITERATIONS=2000000 cargo test --release -p cubrid-protocol --test fuzz_decoding
+```
+
+A panic prints the failing bytes; add them as a unit test next to the decoder.
+
 ## Live CUBRID setup
 
 The repository contains `docker-compose.yml` with default CUBRID 11.4 (override with `CUBRID_VERSION=11.2 docker compose up -d` to investigate an older server), `CUBRID_DB=testdb` and host port 33000. Integration helpers use **both** `CUBRID_TEST_URL` (clients) and `CUBRID_DSN` (pool). Run only with an isolated disposable broker/database:

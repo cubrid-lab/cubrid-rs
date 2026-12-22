@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Fixed
+- Hostile element counts in CAS replies are rejected instead of aborting the
+  process on allocation; negative FETCH and row counts no longer loop or overflow (#76).
 - Oversized or truncated CAS response frames are rejected and close the client (#59).
 - `AsyncPool` no longer loses capacity when a `get` is cancelled or a lease is closed (#60).
 - Pools reset or discard sessions with open transactions before reuse (#61).

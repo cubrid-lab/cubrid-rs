@@ -234,7 +234,8 @@ impl Client {
 
         let mut affected: u64 = 0;
         for info in &result.result_infos {
-            affected += info.result_count as u64;
+            // A negative count from the server must not wrap or overflow.
+            affected = affected.saturating_add(u64::try_from(info.result_count).unwrap_or(0));
         }
         Ok(affected)
     }
@@ -549,7 +550,8 @@ impl Statement {
 
         let mut affected: u64 = 0;
         for info in &result.result_infos {
-            affected += info.result_count as u64;
+            // A negative count from the server must not wrap or overflow.
+            affected = affected.saturating_add(u64::try_from(info.result_count).unwrap_or(0));
         }
         Ok(affected)
     }
