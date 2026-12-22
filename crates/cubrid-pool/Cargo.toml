@@ -10,10 +10,12 @@ homepage.workspace = true
 keywords = ["cubrid", "database", "pool", "connection"]
 categories = ["database"]
 authors.workspace = true
+# Tests use workspace-relative fixtures (including throwaway TLS keys).
+exclude = ["tests/", "examples/"]
 
 [dependencies]
-cubrid-client = { path = "../cubrid-client" }
-cubrid-tokio = { path = "../cubrid-tokio" }
+cubrid-client.workspace = true
+cubrid-tokio.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 

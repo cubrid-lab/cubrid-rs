@@ -10,9 +10,11 @@ homepage.workspace = true
 keywords = ["cubrid", "database", "client", "sql"]
 categories = ["database"]
 authors.workspace = true
+# Tests use workspace-relative fixtures (including throwaway TLS keys).
+exclude = ["tests/", "examples/"]
 
 [dependencies]
-cubrid-protocol = { path = "../cubrid-protocol" }
+cubrid-protocol.workspace = true
 thiserror.workspace = true
 rustls = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }

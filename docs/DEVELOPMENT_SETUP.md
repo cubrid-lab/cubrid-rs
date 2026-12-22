@@ -93,7 +93,7 @@ cargo test --workspace -- --ignored
 docker compose down
 ```
 
-The ignored-test selector alone is insufficient evidence; verify a nonzero count of actual SQL-executing tests and capture pass/fail/skip on named CUBRID versions. Pull-request and main CI run the live suite on CUBRID **11.4** only; the job records the server version and image digest in its summary and fails if no live test ran. CUBRID 11.0 and 11.2 run only when the `CUBRID compatibility` workflow is dispatched manually; run it before any release that makes claims about those versions. Until a run is recorded, 11.0/11.2 are not claimed as tested on the current code.
+The ignored-test selector alone is insufficient evidence; verify a nonzero count of actual SQL-executing tests and capture pass/fail/skip on named CUBRID versions. Pull-request and main CI run the live suite on CUBRID **11.4** only; the job records the server version and image digest in its summary and fails if no live test ran. CUBRID 11.0 and 11.2 run only in the manually dispatched `Release preflight` workflow (see `RELEASE_POLICY.md`). Until a run is recorded, 11.0/11.2 are not claimed as tested on the current code.
 
 ## Cargo publication feasibility
 

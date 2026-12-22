@@ -10,10 +10,12 @@ homepage.workspace = true
 keywords = ["cubrid", "database", "async", "tokio"]
 categories = ["database", "asynchronous"]
 authors.workspace = true
+# Tests use workspace-relative fixtures (including throwaway TLS keys).
+exclude = ["tests/", "examples/"]
 
 [dependencies]
-cubrid-protocol = { path = "../cubrid-protocol" }
-cubrid-client = { path = "../cubrid-client" }
+cubrid-protocol.workspace = true
+cubrid-client.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 tokio-rustls = { workspace = true, optional = true }

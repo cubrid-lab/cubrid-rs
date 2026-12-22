@@ -10,6 +10,8 @@ homepage.workspace = true
 keywords = ["cubrid", "database", "protocol", "cas"]
 categories = ["database"]
 authors.workspace = true
+# Tests use workspace-relative fixtures (including throwaway TLS keys).
+exclude = ["tests/", "examples/"]
 
 [dependencies]
 thiserror.workspace = true

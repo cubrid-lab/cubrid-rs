@@ -19,6 +19,10 @@ categories = ["database"]
 authors = ["Gyeongjun Paik <paikend@gmail.com>", "Yeongseon Choe <yeongseon.choe@gmail.com>"]
 
 [workspace.dependencies]
+# Internal crates carry a version so that they can be packaged and published.
+cubrid-protocol = { path = "crates/cubrid-protocol", version = "0.1.0" }
+cubrid-client = { path = "crates/cubrid-client", version = "0.1.0" }
+cubrid-tokio = { path = "crates/cubrid-tokio", version = "0.1.0" }
 thiserror = "2"
 bytes = "1"
 tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", "macros", "sync", "time"] }
