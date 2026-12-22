@@ -176,6 +176,23 @@ against this repository's open queue. Use exactly one
 Only remove the intake status after verifying the saved GitHub labels and
 actual triage decision. A priority label never means a PR is merge-ready.
 
+### Triage checklist
+
+Issues created through the API or CLI get the intake label from
+`.github/workflows/issue-triage.yml`; do not remove it before finishing this list.
+
+- [ ] Evidence or reproduction is real and in this repository's scope.
+- [ ] No duplicate open or closed issue and no overlapping PR. A duplicate is
+  closed with a link to the original after moving over any new evidence.
+- [ ] One type label; compare with **all** open issues, then one priority label.
+- [ ] One size label. Split `size: XL` work into independently reviewable issues
+  and keep the parent open as a tracker; do not close it automatically.
+- [ ] Dependencies and verifiable acceptance criteria are written down.
+- [ ] Read the labels back, then remove `status: needs triage`:
+  `gh issue view <number> --json labels`.
+
+Keep assignees and existing area labels. Do not use `size: medium`; use `size: M`.
+
 A human contributor can work on an unclaimed issue without a named AI reviewer
 or preapproval; maintainer-operated autonomous agents need explicit authorization
 and a confirmed assignee for internally assigned/reserved work. Check active
