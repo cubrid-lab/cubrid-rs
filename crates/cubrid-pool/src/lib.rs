@@ -52,10 +52,9 @@
 
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
 
 /// Pool errors.
 #[derive(Debug, Error)]
@@ -198,10 +197,7 @@ impl SyncPool {
         // Try to get an idle connection
         if let Some(client) = inner.idle.pop_front() {
             inner.active_count += 1;
-            return Ok(SyncPooledConnection {
-                client: Some(client),
-                pool: Arc::clone(&self.inner),
-            });
+            return Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)));
         }
 
         // Create a new connection if under max
@@ -212,10 +208,7 @@ impl SyncPool {
             // Drop lock before connecting
             drop(inner);
             match cubrid_client::Client::connect(&dsn) {
-                Ok(client) => Ok(SyncPooledConnection {
-                    client: Some(client),
-                    pool: Arc::clone(&self.inner),
-                }),
+                Ok(client) => Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner))),
                 Err(e) => {
                     // Decrement active count on failure
                     let mut inner = self.inner.lock().unwrap();
@@ -257,7 +250,19 @@ impl SyncPool {
 /// Derefs to `cubrid_client::Client` for transparent usage.
 pub struct SyncPooledConnection {
     client: Option<cubrid_client::Client>,
+    /// Auto-commit mode the session had when it was checked out; restored on return.
+    baseline_auto_commit: bool,
     pool: Arc<Mutex<SyncPoolInner>>,
+}
+
+impl SyncPooledConnection {
+    fn new(client: cubrid_client::Client, pool: Arc<Mutex<SyncPoolInner>>) -> Self {
+        Self {
+            baseline_auto_commit: client.auto_commit(),
+            client: Some(client),
+            pool,
+        }
+    }
 }
 
 impl Deref for SyncPooledConnection {
@@ -276,13 +281,16 @@ impl DerefMut for SyncPooledConnection {
 
 impl Drop for SyncPooledConnection {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
+        if let Some(mut client) = self.client.take() {
+            // Reset outside the pool lock: a rollback is a network round trip.
+            client.set_auto_commit(self.baseline_auto_commit);
+            let clean = !client.in_transaction() || client.rollback().is_ok();
             let mut inner = self.pool.lock().unwrap();
             inner.active_count -= 1;
-            if !inner.closed && !client.is_closed() {
+            if !inner.closed && clean && !client.is_closed() {
                 inner.idle.push_back(client);
             } else {
-                // Connection is dead or pool is closed — just drop it
+                // Dead, closed pool, or cleanliness unproven (failed rollback): discard
                 drop(client);
             }
         }
@@ -298,12 +306,49 @@ struct AsyncPoolInner {
     closed: bool,
 }
 
+/// Lock the pool state. The guard is never held across an `.await`, so a plain
+/// mutex is enough, and it can be taken from `Drop` on any thread with or
+/// without a Tokio runtime. A panic elsewhere must not stop capacity from being
+/// returned, so poisoning is ignored: the counters are always left consistent.
+fn lock_async(inner: &Mutex<AsyncPoolInner>) -> MutexGuard<'_, AsyncPoolInner> {
+    inner.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One unit of capacity reserved for a connection that is not yet usable.
+///
+/// Dropping it releases the reservation, so a `get()` future that is cancelled
+/// while it connects gives its slot back exactly once.
+struct Reservation {
+    pool: Arc<Mutex<AsyncPoolInner>>,
+}
+
+impl Reservation {
+    /// Turn the reservation into a lease, which now owns the slot.
+    fn into_lease(self, client: cubrid_tokio::Client) -> AsyncPooledConnection {
+        let pool = Arc::clone(&self.pool);
+        std::mem::forget(self);
+        AsyncPooledConnection::new(client, pool)
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        release_slot(&mut lock_async(&self.pool));
+    }
+}
+
+fn release_slot(inner: &mut AsyncPoolInner) {
+    debug_assert!(inner.active_count > 0, "pool slot released twice");
+    inner.active_count = inner.active_count.saturating_sub(1);
+}
+
 /// An async connection pool for `cubrid_tokio::Client`.
 ///
-/// Uses `tokio::sync::Mutex` for async-safe locking.
-/// Connections are returned to the pool when dropped.
+/// Connections are returned to the pool when dropped. Pool bookkeeping is
+/// updated synchronously, so cancelling a `get()` or dropping a lease (even
+/// outside a Tokio runtime) never leaks capacity.
 pub struct AsyncPool {
-    inner: Arc<AsyncMutex<AsyncPoolInner>>,
+    inner: Arc<Mutex<AsyncPoolInner>>,
 }
 
 impl AsyncPool {
@@ -320,7 +365,7 @@ impl AsyncPool {
         }
 
         Ok(AsyncPool {
-            inner: Arc::new(AsyncMutex::new(AsyncPoolInner {
+            inner: Arc::new(Mutex::new(AsyncPoolInner {
                 config,
                 idle,
                 active_count: 0,
@@ -334,49 +379,48 @@ impl AsyncPool {
     /// If an idle connection is available, it is returned.
     /// If the pool hasn't reached `max_size`, a new connection is created.
     /// Otherwise, returns `Error::PoolExhausted`.
+    ///
+    /// Cancel-safe: if the returned future is dropped while it is connecting,
+    /// its reserved slot is released. If the pool is closed while connecting,
+    /// the new connection is discarded and `Error::PoolClosed` is returned.
     pub async fn get(&self) -> Result<AsyncPooledConnection, Error> {
-        let mut inner = self.inner.lock().await;
-        if inner.closed {
+        let dsn = {
+            let mut inner = lock_async(&self.inner);
+            if inner.closed {
+                return Err(Error::PoolClosed);
+            }
+
+            // Try to get an idle connection
+            if let Some(client) = inner.idle.pop_front() {
+                inner.active_count += 1;
+                return Ok(AsyncPooledConnection::new(client, Arc::clone(&self.inner)));
+            }
+
+            // Reserve a slot for a new connection if under max
+            let total = inner.active_count + inner.idle.len();
+            if total >= inner.config.max_size {
+                return Err(Error::PoolExhausted {
+                    max: inner.config.max_size,
+                });
+            }
+            inner.active_count += 1;
+            inner.config.dsn.clone()
+        };
+        let reservation = Reservation {
+            pool: Arc::clone(&self.inner),
+        };
+
+        let client = cubrid_tokio::Client::connect(&dsn).await?;
+        if lock_async(&self.inner).closed {
+            // Closed while connecting: never hand out a lease after close.
             return Err(Error::PoolClosed);
         }
-
-        // Try to get an idle connection
-        if let Some(client) = inner.idle.pop_front() {
-            inner.active_count += 1;
-            return Ok(AsyncPooledConnection {
-                client: Some(client),
-                pool: Arc::clone(&self.inner),
-            });
-        }
-
-        // Create a new connection if under max
-        let total = inner.active_count + inner.idle.len();
-        if total < inner.config.max_size {
-            let dsn = inner.config.dsn.clone();
-            inner.active_count += 1;
-            // Drop lock before connecting
-            drop(inner);
-            match cubrid_tokio::Client::connect(&dsn).await {
-                Ok(client) => Ok(AsyncPooledConnection {
-                    client: Some(client),
-                    pool: Arc::clone(&self.inner),
-                }),
-                Err(e) => {
-                    let mut inner = self.inner.lock().await;
-                    inner.active_count -= 1;
-                    Err(e.into())
-                }
-            }
-        } else {
-            Err(Error::PoolExhausted {
-                max: inner.config.max_size,
-            })
-        }
+        Ok(reservation.into_lease(client))
     }
 
     /// Get pool statistics.
     pub async fn status(&self) -> PoolStatus {
-        let inner = self.inner.lock().await;
+        let inner = lock_async(&self.inner);
         PoolStatus {
             max_size: inner.config.max_size,
             idle_count: inner.idle.len(),
@@ -387,9 +431,12 @@ impl AsyncPool {
 
     /// Close the pool and all idle connections.
     pub async fn close(&self) {
-        let mut inner = self.inner.lock().await;
-        inner.closed = true;
-        for mut client in inner.idle.drain(..) {
+        let idle: Vec<_> = {
+            let mut inner = lock_async(&self.inner);
+            inner.closed = true;
+            inner.idle.drain(..).collect()
+        };
+        for mut client in idle {
             let _ = client.close().await;
         }
     }
@@ -401,7 +448,19 @@ impl AsyncPool {
 /// Derefs to `cubrid_tokio::Client` for transparent usage.
 pub struct AsyncPooledConnection {
     client: Option<cubrid_tokio::Client>,
-    pool: Arc<AsyncMutex<AsyncPoolInner>>,
+    /// Auto-commit mode the session had when it was checked out; restored on return.
+    baseline_auto_commit: bool,
+    pool: Arc<Mutex<AsyncPoolInner>>,
+}
+
+impl AsyncPooledConnection {
+    fn new(client: cubrid_tokio::Client, pool: Arc<Mutex<AsyncPoolInner>>) -> Self {
+        Self {
+            baseline_auto_commit: client.auto_commit(),
+            client: Some(client),
+            pool,
+        }
+    }
 }
 
 impl Deref for AsyncPooledConnection {
@@ -420,20 +479,16 @@ impl DerefMut for AsyncPooledConnection {
 
 impl Drop for AsyncPooledConnection {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
-            let pool = Arc::clone(&self.pool);
-            if client.is_closed() {
-                // Dead connection — just drop
-                return;
+        if let Some(mut client) = self.client.take() {
+            client.set_auto_commit(self.baseline_auto_commit);
+            let mut inner = lock_async(&self.pool);
+            release_slot(&mut inner);
+            // `drop` cannot await a rollback, so a session that may hold an open
+            // transaction is discarded; closing its socket makes the server roll
+            // it back. Only sessions proven clean return to the pool.
+            if !inner.closed && !client.in_transaction() && !client.is_closed() {
+                inner.idle.push_back(client);
             }
-            // Spawn a task to return the connection to the pool
-            tokio::spawn(async move {
-                let mut inner = pool.lock().await;
-                inner.active_count -= 1;
-                if !inner.closed {
-                    inner.idle.push_back(client);
-                }
-            });
         }
     }
 }
@@ -656,5 +711,142 @@ mod tests {
 
         let result = pool.get().await;
         assert!(matches!(result, Err(Error::PoolClosed)));
+    }
+
+    // ─── Deterministic async-pool capacity tests (local fake CAS) ───────────
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::{mpsc, oneshot};
+
+    /// A local CAS that completes the broker handshake and OpenDatabase.
+    /// If `gate` is given, the first connection waits for it after the
+    /// client's first bytes arrive; `accepted` signals each arriving client.
+    async fn fake_cas(
+        gate: Option<oneshot::Receiver<()>>,
+    ) -> (String, mpsc::UnboundedReceiver<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dsn = format!(
+            "cubrid://dba:@127.0.0.1:{}/testdb",
+            listener.local_addr().unwrap().port()
+        );
+        let (accepted_tx, accepted_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut gate = gate;
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let accepted = accepted_tx.clone();
+                let gate = gate.take();
+                tokio::spawn(async move {
+                    let mut hello = [0u8; 10];
+                    if sock.read_exact(&mut hello).await.is_err() {
+                        return;
+                    }
+                    let _ = accepted.send(());
+                    if let Some(gate) = gate {
+                        let _ = gate.await;
+                    }
+                    let _ = sock.write_all(&[0, 0, 0, 0]).await; // no redirect
+                    let mut open_db = [0u8; 628];
+                    if sock.read_exact(&mut open_db).await.is_err() {
+                        return;
+                    }
+                    let mut reply = vec![0, 0, 0, 24, 1, 0, 0, 0, 0, 0, 0, 0];
+                    let mut broker = [0u8; 16];
+                    broker[4] = 0x47;
+                    reply.extend_from_slice(&broker);
+                    reply.extend_from_slice(&[0, 0, 0, 1]); // session id
+                    let _ = sock.write_all(&reply).await;
+                    let mut rest = Vec::new();
+                    let _ = sock.read_to_end(&mut rest).await;
+                });
+            }
+        });
+        (dsn, accepted_rx)
+    }
+
+    fn one_slot(dsn: String) -> PoolConfig {
+        PoolConfig::new(&dsn).max_size(1).min_idle(0)
+    }
+
+    #[tokio::test]
+    async fn a_closed_client_returns_its_slot_exactly_once() {
+        let (dsn, _accepted) = fake_cas(None).await;
+        let pool = AsyncPool::new(one_slot(dsn)).await.unwrap();
+
+        let mut lease = pool.get().await.unwrap();
+        lease.close().await.unwrap();
+        drop(lease);
+
+        let status = pool.status().await;
+        assert_eq!((status.active_count, status.idle_count), (0, 0));
+        // The slot is usable again.
+        let again = pool.get().await.unwrap();
+        assert_eq!(pool.status().await.active_count, 1);
+        drop(again);
+        let status = pool.status().await;
+        assert_eq!((status.active_count, status.idle_count), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_get_releases_its_reservation() {
+        let (_never_opened, gate) = oneshot::channel::<()>();
+        let (dsn, mut accepted) = fake_cas(Some(gate)).await;
+        let pool = Arc::new(AsyncPool::new(one_slot(dsn)).await.unwrap());
+
+        let attempt = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get().await.map(|_| ()) })
+        };
+        accepted.recv().await.unwrap(); // the attempt is stalled in its handshake
+        assert_eq!(pool.status().await.active_count, 1);
+
+        attempt.abort();
+        assert!(attempt.await.unwrap_err().is_cancelled());
+        assert_eq!(pool.status().await.active_count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_lease_dropped_outside_a_runtime_is_returned() {
+        let (dsn, _accepted) = fake_cas(None).await;
+        let pool = AsyncPool::new(one_slot(dsn)).await.unwrap();
+        let lease = pool.get().await.unwrap();
+
+        std::thread::spawn(move || drop(lease)).join().unwrap();
+
+        let status = pool.status().await;
+        assert_eq!((status.active_count, status.idle_count), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn closing_while_connecting_hands_out_no_lease_and_leaks_nothing() {
+        let (open, gate) = oneshot::channel();
+        let (dsn, mut accepted) = fake_cas(Some(gate)).await;
+        let pool = Arc::new(AsyncPool::new(one_slot(dsn)).await.unwrap());
+
+        let attempt = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get().await.map(|_| ()) })
+        };
+        accepted.recv().await.unwrap();
+        pool.close().await;
+        open.send(()).unwrap(); // let the handshake finish after the close
+
+        assert!(matches!(attempt.await.unwrap(), Err(Error::PoolClosed)));
+        let status = pool.status().await;
+        assert_eq!((status.active_count, status.idle_count), (0, 0));
+        assert!(status.closed);
+    }
+
+    #[tokio::test]
+    async fn a_lease_returned_after_close_is_discarded() {
+        let (dsn, _accepted) = fake_cas(None).await;
+        let pool = AsyncPool::new(one_slot(dsn)).await.unwrap();
+        let lease = pool.get().await.unwrap();
+        pool.close().await;
+        drop(lease);
+
+        let status = pool.status().await;
+        assert_eq!((status.active_count, status.idle_count), (0, 0));
+        assert!(matches!(pool.get().await, Err(Error::PoolClosed)));
     }
 }

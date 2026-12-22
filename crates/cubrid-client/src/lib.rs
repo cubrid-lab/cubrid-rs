@@ -85,6 +85,15 @@ pub enum Error {
     },
 }
 
+/// Hand out a process-unique id for each connected client.
+///
+/// A prepared handle is only valid on the CAS session that created it, so a
+/// [`Statement`] records the id of its client and refuses any other.
+fn next_session_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A synchronous CUBRID database client.
 ///
 /// Connects to a CUBRID broker via TCP and communicates using the CAS
@@ -98,6 +107,10 @@ pub enum Error {
 pub struct Client {
     conn: Option<Connection>,
     auto_commit: bool,
+    /// A statement was sent with auto-commit off and no COMMIT/ROLLBACK has completed since.
+    in_transaction: bool,
+    /// Process-unique id; see [`next_session_id`].
+    session: u64,
     proto_version: i32,
 }
 
@@ -161,6 +174,8 @@ impl Client {
         Ok(Client {
             conn: Some(conn),
             auto_commit: dsn.auto_commit,
+            in_transaction: false,
+            session: next_session_id(),
             proto_version: result.proto_version,
         })
     }
@@ -180,13 +195,21 @@ impl Client {
     /// # Ok::<(), cubrid_client::Error>(())
     /// ```
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, Error> {
+        if !params.is_empty() {
+            // Parameters travel as typed bind values, never as SQL text: prepare,
+            // execute with the bound values, then release the handle.
+            let mut stmt = self.prepare(sql)?;
+            let result = stmt.execute(self, params);
+            let _ = stmt.close(self);
+            return result;
+        }
         let auto_commit = self.auto_commit;
+        self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
         let conn = self.conn_mut()?;
 
-        let final_sql = interpolate_params(sql, params);
         let cas_info = conn.cas_info();
-        let req = request::write_prepare_and_execute(&final_sql, auto_commit, &cas_info);
+        let req = request::write_prepare_and_execute(sql, auto_commit, &cas_info);
         conn.send_framed(&req)?;
         let resp = conn.recv_framed()?;
 
@@ -222,13 +245,21 @@ impl Client {
     /// # Ok::<(), cubrid_client::Error>(())
     /// ```
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult, Error> {
+        if !params.is_empty() {
+            // Parameters travel as typed bind values, never as SQL text: prepare,
+            // execute with the bound values, then release the handle.
+            let mut stmt = self.prepare(sql)?;
+            let result = stmt.query_with(self, params);
+            let _ = stmt.close(self);
+            return result;
+        }
         let auto_commit = self.auto_commit;
+        self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
         let conn = self.conn_mut()?;
 
-        let final_sql = interpolate_params(sql, params);
         let cas_info = conn.cas_info();
-        let req = request::write_prepare_and_execute(&final_sql, auto_commit, &cas_info);
+        let req = request::write_prepare_and_execute(sql, auto_commit, &cas_info);
         conn.send_framed(&req)?;
         let resp = conn.recv_framed()?;
 
@@ -297,7 +328,7 @@ impl Client {
             bind_count: result.bind_count,
             columns: result.columns,
             closed: false,
-            sql: sql.to_string(),
+            session: self.session,
         })
     }
 
@@ -354,6 +385,15 @@ impl Client {
         self.auto_commit
     }
 
+    /// Whether a transaction may be open on this session.
+    ///
+    /// True once a statement was sent with auto-commit off, until a COMMIT or
+    /// ROLLBACK completes. Conservative: it stays true if the outcome of such a
+    /// statement is unknown. Pools use it to decide whether a session is clean.
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
     /// Get the negotiated protocol version.
     pub fn proto_version(&self) -> i32 {
         self.proto_version
@@ -371,13 +411,22 @@ impl Client {
     }
 
     /// Check if the connection is closed.
+    ///
+    /// A connection whose response read failed is closed too: the stream is at an
+    /// unknown position, so it is dropped rather than reused.
     pub fn is_closed(&self) -> bool {
-        self.conn.is_none()
+        match &self.conn {
+            Some(conn) => conn.is_broken(),
+            None => true,
+        }
     }
 
     // ─── Internal helpers ──────────────────────────────────────────────
 
     fn conn_mut(&mut self) -> Result<&mut Connection, Error> {
+        if self.conn.as_ref().is_some_and(Connection::is_broken) {
+            self.conn = None;
+        }
         self.conn.as_mut().ok_or(Error::ConnectionClosed)
     }
 
@@ -390,6 +439,7 @@ impl Client {
         // Parse simple response (CAS_INFO + response_code)
         let new_cas_info = parse_simple_response(&resp)?;
         conn.set_cas_info(new_cas_info);
+        self.in_transaction = false;
         Ok(())
     }
 
@@ -447,16 +497,38 @@ impl Drop for Client {
 ///
 /// Created via [`Client::prepare`]. Must be explicitly closed via [`Statement::close`]
 /// to release the server-side query handle.
+///
+/// A statement belongs to the client (CAS session) that prepared it: `execute`,
+/// `query_with` and `close` return an error for any other client instead of
+/// sending it a handle it does not own.
+///
+/// Parameters are bound server-side as typed values (Execute, function code 3),
+/// separate from the SQL text. The number of parameters must equal the number of
+/// `?` placeholders, and an empty byte string is rejected because the server
+/// would read it as NULL; both errors are returned before anything is sent.
 pub struct Statement {
     query_handle: i32,
     statement_type: StatementType,
     bind_count: i32,
     columns: Vec<ColumnMetaData>,
     closed: bool,
-    sql: String,
+    /// Id of the client (CAS session) that prepared this statement.
+    session: u64,
 }
 
 impl Statement {
+    /// Refuse a client other than the one that prepared this statement: the
+    /// server-side handle exists only on that CAS session.
+    fn check_owner(&self, client: &Client) -> Result<(), Error> {
+        if client.session == self.session {
+            Ok(())
+        } else {
+            Err(Error::Protocol(ProtocolError::InvalidPacket(
+                "statement was prepared on a different client session".to_string(),
+            )))
+        }
+    }
+
     /// Execute this prepared statement with the given parameters.
     ///
     /// Returns the number of affected rows.
@@ -464,14 +536,10 @@ impl Statement {
         if self.closed {
             return Err(Error::ConnectionClosed);
         }
-        if !params.is_empty() {
-            // Parameters are not bound to this prepared handle. They are substituted
-            // into the SQL text on the client (`interpolate_params`) and the result is
-            // sent as one PrepareAndExecute request (function code 41), because CAS
-            // server-side binding is not reliable for every statement type.
-            return client.execute(&self.sql, params);
-        }
+        self.check_owner(client)?;
+        request::check_bind_params(self.bind_count, params)?;
         let auto_commit = client.auto_commit;
+        client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
         let conn = client.conn_mut()?;
         let cas_info = conn.cas_info();
@@ -499,6 +567,10 @@ impl Statement {
     /// Query this prepared statement with the given parameters.
     ///
     /// Returns all rows.
+    #[deprecated(
+        since = "0.1.0",
+        note = "always fails: a statement does not own a connection; use `query_with(client, params)`"
+    )]
     pub fn query(&mut self, params: &[Value]) -> Result<QueryResult, Error> {
         // Note: this method takes &mut self but needs client for I/O.
         // For simplicity, we return an error — use Statement::query_with(client, params) instead.
@@ -517,14 +589,10 @@ impl Statement {
         if self.closed {
             return Err(Error::ConnectionClosed);
         }
-        if !params.is_empty() {
-            // Parameters are not bound to this prepared handle. They are substituted
-            // into the SQL text on the client (`interpolate_params`) and the result is
-            // sent as one PrepareAndExecute request (function code 41), because CAS
-            // server-side binding is not reliable for every statement type.
-            return client.query(&self.sql, params);
-        }
+        self.check_owner(client)?;
+        request::check_bind_params(self.bind_count, params)?;
         let auto_commit = client.auto_commit;
+        client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
         let conn = client.conn_mut()?;
         let cas_info = conn.cas_info();
@@ -583,6 +651,7 @@ impl Statement {
         if self.closed {
             return Ok(());
         }
+        self.check_owner(client)?;
         self.closed = true;
         if self.query_handle > 0 {
             client.close_query_handle(self.query_handle);
@@ -657,262 +726,9 @@ fn parse_simple_response(data: &[u8]) -> Result<[u8; SIZE_CAS_INFO], Error> {
     Ok(cas_info)
 }
 
-/// Interpolate bind parameters into the SQL string using client-side substitution.
-///
-/// This matches the approach used by cubrid-go and pycubrid: replace `?` placeholders
-/// with escaped literal values. This is necessary because CUBRID's CAS protocol
-/// does not reliably support server-side bind parameters for all statement types.
-fn interpolate_params(sql: &str, params: &[Value]) -> String {
-    if params.is_empty() {
-        return sql.to_string();
-    }
-
-    let mut result = String::with_capacity(sql.len() + params.len() * 16);
-    let mut param_idx = 0;
-    let mut chars = sql.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '?' && param_idx < params.len() {
-            result.push_str(&format_value(&params[param_idx]));
-            param_idx += 1;
-        } else if ch == '\'' {
-            // Skip through string literals without replacing ? inside them
-            result.push(ch);
-            for inner in chars.by_ref() {
-                result.push(inner);
-                if inner == '\'' {
-                    break;
-                }
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
-
-/// Format a Value as a SQL literal.
-fn format_value(value: &Value) -> String {
-    match value {
-        Value::Null => "NULL".to_string(),
-        Value::Bool(v) => if *v { "1" } else { "0" }.to_string(),
-        Value::Short(v) => v.to_string(),
-        Value::Int(v) => v.to_string(),
-        Value::Long(v) => v.to_string(),
-        Value::Float(v) => v.to_string(),
-        Value::Double(v) => v.to_string(),
-        Value::String(v) => {
-            let escaped = v.replace('\'', "''");
-            format!("'{escaped}'")
-        }
-        Value::Bytes(v) => {
-            let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
-            format!("X'{hex}'")
-        }
-        Value::Date { year, month, day } => {
-            format!("DATE'{year:04}-{month:02}-{day:02}'")
-        }
-        Value::Time {
-            hour,
-            minute,
-            second,
-        } => {
-            format!("TIME'{hour:02}:{minute:02}:{second:02}'")
-        }
-        Value::Timestamp {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-        } => {
-            format!("TIMESTAMP'{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}'")
-        }
-        Value::Datetime {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            ms,
-        } => {
-            format!(
-                "DATETIME'{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{ms:03}'"
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_interpolate_no_params() {
-        let sql = "SELECT * FROM t";
-        assert_eq!(interpolate_params(sql, &[]), sql);
-    }
-
-    #[test]
-    fn test_interpolate_int_param() {
-        let sql = "SELECT * FROM t WHERE id = ?";
-        let result = interpolate_params(sql, &[Value::Int(42)]);
-        assert_eq!(result, "SELECT * FROM t WHERE id = 42");
-    }
-
-    #[test]
-    fn test_interpolate_string_param() {
-        let sql = "INSERT INTO t (name) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::from("hello")]);
-        assert_eq!(result, "INSERT INTO t (name) VALUES ('hello')");
-    }
-
-    #[test]
-    fn test_interpolate_string_with_quotes() {
-        let sql = "INSERT INTO t (name) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::from("it's")]);
-        assert_eq!(result, "INSERT INTO t (name) VALUES ('it''s')");
-    }
-
-    #[test]
-    fn test_interpolate_null() {
-        let sql = "INSERT INTO t (name) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::Null]);
-        assert_eq!(result, "INSERT INTO t (name) VALUES (NULL)");
-    }
-
-    #[test]
-    fn test_interpolate_multiple_params() {
-        let sql = "INSERT INTO t (a, b, c) VALUES (?, ?, ?)";
-        let result = interpolate_params(
-            sql,
-            &[
-                Value::Int(1),
-                Value::from("two"),
-                Value::Double(std::f64::consts::PI),
-            ],
-        );
-        assert_eq!(
-            result,
-            format!(
-                "INSERT INTO t (a, b, c) VALUES (1, 'two', {})",
-                std::f64::consts::PI
-            )
-        );
-    }
-
-    #[test]
-    fn test_interpolate_preserves_quoted_question_mark() {
-        let sql = "SELECT * FROM t WHERE name = '?' AND id = ?";
-        let result = interpolate_params(sql, &[Value::Int(1)]);
-        assert_eq!(result, "SELECT * FROM t WHERE name = '?' AND id = 1");
-    }
-
-    #[test]
-    fn test_interpolate_bool() {
-        let sql = "INSERT INTO t (flag) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::Bool(true)]);
-        assert_eq!(result, "INSERT INTO t (flag) VALUES (1)");
-    }
-
-    #[test]
-    fn test_interpolate_bytes() {
-        let sql = "INSERT INTO t (data) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::Bytes(vec![0xCA, 0xFE])]);
-        assert_eq!(result, "INSERT INTO t (data) VALUES (X'cafe')");
-    }
-
-    #[test]
-    fn test_interpolate_date() {
-        let sql = "INSERT INTO t (d) VALUES (?)";
-        let result = interpolate_params(
-            sql,
-            &[Value::Date {
-                year: 2024,
-                month: 6,
-                day: 15,
-            }],
-        );
-        assert_eq!(result, "INSERT INTO t (d) VALUES (DATE'2024-06-15')");
-    }
-
-    #[test]
-    fn test_interpolate_time() {
-        let sql = "INSERT INTO t (t) VALUES (?)";
-        let result = interpolate_params(
-            sql,
-            &[Value::Time {
-                hour: 14,
-                minute: 30,
-                second: 45,
-            }],
-        );
-        assert_eq!(result, "INSERT INTO t (t) VALUES (TIME'14:30:45')");
-    }
-
-    #[test]
-    fn test_interpolate_timestamp() {
-        let sql = "INSERT INTO t (ts) VALUES (?)";
-        let result = interpolate_params(
-            sql,
-            &[Value::Timestamp {
-                year: 2024,
-                month: 6,
-                day: 15,
-                hour: 14,
-                minute: 30,
-                second: 45,
-            }],
-        );
-        assert_eq!(
-            result,
-            "INSERT INTO t (ts) VALUES (TIMESTAMP'2024-06-15 14:30:45')"
-        );
-    }
-
-    #[test]
-    fn test_interpolate_datetime() {
-        let sql = "INSERT INTO t (dt) VALUES (?)";
-        let result = interpolate_params(
-            sql,
-            &[Value::Datetime {
-                year: 2024,
-                month: 6,
-                day: 15,
-                hour: 14,
-                minute: 30,
-                second: 45,
-                ms: 123,
-            }],
-        );
-        assert_eq!(
-            result,
-            "INSERT INTO t (dt) VALUES (DATETIME'2024-06-15 14:30:45.123')"
-        );
-    }
-
-    #[test]
-    fn test_format_value_long() {
-        assert_eq!(format_value(&Value::Long(9999999999)), "9999999999");
-    }
-
-    #[test]
-    fn test_format_value_float() {
-        let s = format_value(&Value::Float(1.5));
-        assert!(s.starts_with("1.5"));
-    }
-
-    #[test]
-    fn test_format_value_short() {
-        assert_eq!(format_value(&Value::Short(42)), "42");
-    }
-
-    #[test]
-    fn test_format_value_bool_false() {
-        assert_eq!(format_value(&Value::Bool(false)), "0");
-    }
 
     #[test]
     fn test_query_result_column_names() {
@@ -1018,10 +834,98 @@ mod tests {
             bind_count: 3,
             columns: vec![],
             closed: false,
-            sql: String::new(),
+            session: 0,
         };
         assert_eq!(stmt.bind_count(), 3);
         assert_eq!(stmt.statement_type(), StatementType::Select);
         assert!(stmt.columns().is_empty());
+    }
+
+    #[test]
+    fn a_framing_error_closes_the_client_and_nothing_is_retried() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.write_all(&u32::MAX.to_be_bytes());
+            // Count every byte the client sends after the bad frame.
+            let mut rest = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut sock, &mut rest);
+            rest.len()
+        });
+        let mut conn =
+            Connection::connect_to("127.0.0.1", port, std::time::Duration::from_secs(5)).unwrap();
+        assert!(conn.recv_framed().is_err());
+        let mut client = Client {
+            conn: Some(conn),
+            auto_commit: true,
+            in_transaction: false,
+            session: 0,
+            proto_version: 0,
+        };
+
+        assert!(client.is_closed());
+        assert!(matches!(
+            client.query("SELECT 1", &[]),
+            Err(Error::ConnectionClosed)
+        ));
+        assert!(
+            client.conn.is_none(),
+            "the broken connection must be dropped"
+        );
+        assert_eq!(server.join().unwrap(), 0, "no SQL may reach the server");
+    }
+
+    fn closed_client(session: u64) -> Client {
+        Client {
+            conn: None,
+            auto_commit: true,
+            in_transaction: false,
+            session,
+            proto_version: 0,
+        }
+    }
+
+    fn statement_on(session: u64) -> Statement {
+        Statement {
+            query_handle: 7,
+            statement_type: StatementType::Select,
+            bind_count: 0,
+            columns: vec![],
+            closed: false,
+            session,
+        }
+    }
+
+    fn is_wrong_session(err: &Error) -> bool {
+        matches!(err, Error::Protocol(ProtocolError::InvalidPacket(m)) if m.contains("different client session"))
+    }
+
+    #[test]
+    fn test_statement_refuses_a_different_session() {
+        let mut other = closed_client(2);
+        let mut stmt = statement_on(1);
+
+        // The ownership check runs before any I/O or connection check.
+        assert!(is_wrong_session(
+            &stmt.execute(&mut other, &[]).unwrap_err()
+        ));
+        assert!(is_wrong_session(
+            &stmt.query_with(&mut other, &[]).unwrap_err()
+        ));
+        assert!(is_wrong_session(&stmt.close(&mut other).unwrap_err()));
+        // A refused close must not mark the statement closed: its owner can still close it.
+        assert!(!stmt.closed);
+        assert_eq!(stmt.query_handle, 7);
+
+        // The owning session is accepted by the check (it then fails on the dead connection).
+        let mut owner = closed_client(1);
+        assert!(matches!(
+            stmt.execute(&mut owner, &[]).unwrap_err(),
+            Error::ConnectionClosed
+        ));
     }
 }

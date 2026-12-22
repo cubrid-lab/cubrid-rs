@@ -86,6 +86,15 @@ pub enum Error {
     },
 }
 
+/// Hand out a process-unique id for each connected client.
+///
+/// A prepared handle is only valid on the CAS session that created it, so a
+/// [`Statement`] records the id of its client and refuses any other.
+fn next_session_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// An async CUBRID database client using tokio.
 ///
 /// Connects to a CUBRID broker via TCP and communicates using the CAS
@@ -99,6 +108,10 @@ pub enum Error {
 pub struct Client {
     conn: Option<AsyncConnection>,
     auto_commit: bool,
+    /// A statement was sent with auto-commit off and no COMMIT/ROLLBACK has completed since.
+    in_transaction: bool,
+    /// Process-unique id; see [`next_session_id`].
+    session: u64,
     proto_version: i32,
 }
 
@@ -165,6 +178,8 @@ impl Client {
         Ok(Client {
             conn: Some(conn),
             auto_commit: dsn.auto_commit,
+            in_transaction: false,
+            session: next_session_id(),
             proto_version: result.proto_version,
         })
     }
@@ -187,15 +202,22 @@ impl Client {
     /// # }
     /// ```
     pub async fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, Error> {
+        if !params.is_empty() {
+            // Parameters travel as typed bind values, never as SQL text: prepare,
+            // execute with the bound values, then release the handle.
+            let mut stmt = self.prepare(sql).await?;
+            let result = stmt.execute(self, params).await;
+            let _ = stmt.close(self).await;
+            return result;
+        }
         let auto_commit = self.auto_commit;
+        self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
         let conn = self.conn_mut()?;
 
-        let final_sql = interpolate_params(sql, params);
         let cas_info = conn.cas_info();
-        let req = request::write_prepare_and_execute(&final_sql, auto_commit, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let req = request::write_prepare_and_execute(sql, auto_commit, &cas_info);
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) = response::parse_prepare_and_execute(&resp, proto_version)?;
         conn.set_cas_info(new_cas_info);
@@ -233,15 +255,22 @@ impl Client {
     /// # }
     /// ```
     pub async fn query(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult, Error> {
+        if !params.is_empty() {
+            // Parameters travel as typed bind values, never as SQL text: prepare,
+            // execute with the bound values, then release the handle.
+            let mut stmt = self.prepare(sql).await?;
+            let result = stmt.query_with(self, params).await;
+            let _ = stmt.close(self).await;
+            return result;
+        }
         let auto_commit = self.auto_commit;
+        self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
         let conn = self.conn_mut()?;
 
-        let final_sql = interpolate_params(sql, params);
         let cas_info = conn.cas_info();
-        let req = request::write_prepare_and_execute(&final_sql, auto_commit, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let req = request::write_prepare_and_execute(sql, auto_commit, &cas_info);
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) = response::parse_prepare_and_execute(&resp, proto_version)?;
         conn.set_cas_info(new_cas_info);
@@ -285,8 +314,7 @@ impl Client {
         let conn = self.conn_mut()?;
         let cas_info = conn.cas_info();
         let req = request::write_prepare(sql, auto_commit, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) = response::parse_prepare(&resp)?;
         conn.set_cas_info(new_cas_info);
@@ -297,7 +325,7 @@ impl Client {
             bind_count: result.bind_count,
             columns: result.columns,
             closed: false,
-            sql: sql.to_string(),
+            session: self.session,
         })
     }
 
@@ -319,8 +347,7 @@ impl Client {
         let conn = self.conn_mut()?;
         let cas_info = conn.cas_info();
         let req = handshake::write_get_db_version(auto_commit, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
         let (version, new_cas_info) = handshake::parse_get_db_version(&resp)?;
         conn.set_cas_info(new_cas_info);
         Ok(version)
@@ -354,6 +381,15 @@ impl Client {
         self.auto_commit
     }
 
+    /// Whether a transaction may be open on this session.
+    ///
+    /// True once a statement was sent with auto-commit off, until a COMMIT or
+    /// ROLLBACK completes. Conservative: it stays true if the outcome of such a
+    /// statement is unknown. Pools use it to decide whether a session is clean.
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
     /// Get the negotiated protocol version.
     pub fn proto_version(&self) -> i32 {
         self.proto_version
@@ -370,13 +406,22 @@ impl Client {
     }
 
     /// Check if the connection is closed.
+    ///
+    /// A connection whose response read failed is closed too: the stream is at an
+    /// unknown position, so it is dropped rather than reused.
     pub fn is_closed(&self) -> bool {
-        self.conn.is_none()
+        match &self.conn {
+            Some(conn) => conn.is_broken(),
+            None => true,
+        }
     }
 
     // ─── Internal helpers ──────────────────────────────────────────────
 
     fn conn_mut(&mut self) -> Result<&mut AsyncConnection, Error> {
+        if self.conn.as_ref().is_some_and(AsyncConnection::is_broken) {
+            self.conn = None;
+        }
         self.conn.as_mut().ok_or(Error::ConnectionClosed)
     }
 
@@ -384,21 +429,22 @@ impl Client {
         let conn = self.conn_mut()?;
         let cas_info = conn.cas_info();
         let req = handshake::write_end_tran(tran_type, &cas_info);
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
         let new_cas_info = parse_simple_response(&resp)?;
         conn.set_cas_info(new_cas_info);
+        self.in_transaction = false;
         Ok(())
     }
 
     async fn close_query_handle(&mut self, handle: i32) {
-        if let Some(conn) = self.conn.as_mut() {
+        // A retired session must not carry cleanup either: the exchange could
+        // consume the delayed reply of the interrupted request and make the
+        // session look healthy again.
+        if let Ok(conn) = self.conn_mut() {
             let cas_info = conn.cas_info();
             let req = request::write_close_req_handle(handle, &cas_info);
-            if conn.send_framed(&req).await.is_ok() {
-                if let Ok(resp) = conn.recv_framed().await {
-                    let _ = parse_simple_response(&resp);
-                }
+            if let Ok(resp) = conn.round_trip(&req).await {
+                let _ = parse_simple_response(&resp);
             }
         }
     }
@@ -418,8 +464,7 @@ impl Client {
             let conn = self.conn_mut()?;
             let cas_info = conn.cas_info();
             let req = request::write_fetch(query_handle, fetched_count, fetch_size, &cas_info);
-            conn.send_framed(&req).await?;
-            let resp = conn.recv_framed().await?;
+            let resp = conn.round_trip(&req).await?;
 
             let (fetch_result, new_cas_info) = response::parse_fetch(&resp, columns, stmt_type)?;
             conn.set_cas_info(new_cas_info);
@@ -438,16 +483,38 @@ impl Client {
 ///
 /// Created via [`Client::prepare`]. Must be explicitly closed via [`Statement::close`]
 /// to release the server-side query handle.
+///
+/// A statement belongs to the client (CAS session) that prepared it: `execute`,
+/// `query_with` and `close` return an error for any other client instead of
+/// sending it a handle it does not own.
+///
+/// Parameters are bound server-side as typed values (Execute, function code 3),
+/// separate from the SQL text. The number of parameters must equal the number of
+/// `?` placeholders, and an empty byte string is rejected because the server
+/// would read it as NULL; both errors are returned before anything is sent.
 pub struct Statement {
     query_handle: i32,
     statement_type: StatementType,
     bind_count: i32,
     columns: Vec<ColumnMetaData>,
     closed: bool,
-    sql: String,
+    /// Id of the client (CAS session) that prepared this statement.
+    session: u64,
 }
 
 impl Statement {
+    /// Refuse a client other than the one that prepared this statement: the
+    /// server-side handle exists only on that CAS session.
+    fn check_owner(&self, client: &Client) -> Result<(), Error> {
+        if client.session == self.session {
+            Ok(())
+        } else {
+            Err(Error::Protocol(ProtocolError::InvalidPacket(
+                "statement was prepared on a different client session".to_string(),
+            )))
+        }
+    }
+
     /// Execute this prepared statement with the given parameters.
     ///
     /// Returns the number of affected rows.
@@ -455,14 +522,10 @@ impl Statement {
         if self.closed {
             return Err(Error::ConnectionClosed);
         }
-        if !params.is_empty() {
-            // Parameters are not bound to this prepared handle. They are substituted
-            // into the SQL text on the client (`interpolate_params`) and the result is
-            // sent as one PrepareAndExecute request (function code 41), because CAS
-            // server-side binding is not reliable for every statement type.
-            return client.execute(&self.sql, params).await;
-        }
+        self.check_owner(client)?;
+        request::check_bind_params(self.bind_count, params)?;
         let auto_commit = client.auto_commit;
+        client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
         let conn = client.conn_mut()?;
         let cas_info = conn.cas_info();
@@ -473,8 +536,7 @@ impl Statement {
             auto_commit,
             &cas_info,
         );
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) =
             response::parse_execute(&resp, &self.columns, self.statement_type, proto_version)?;
@@ -496,14 +558,10 @@ impl Statement {
         if self.closed {
             return Err(Error::ConnectionClosed);
         }
-        if !params.is_empty() {
-            // Parameters are not bound to this prepared handle. They are substituted
-            // into the SQL text on the client (`interpolate_params`) and the result is
-            // sent as one PrepareAndExecute request (function code 41), because CAS
-            // server-side binding is not reliable for every statement type.
-            return client.query(&self.sql, params).await;
-        }
+        self.check_owner(client)?;
+        request::check_bind_params(self.bind_count, params)?;
         let auto_commit = client.auto_commit;
+        client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
         let conn = client.conn_mut()?;
         let cas_info = conn.cas_info();
@@ -514,8 +572,7 @@ impl Statement {
             auto_commit,
             &cas_info,
         );
-        conn.send_framed(&req).await?;
-        let resp = conn.recv_framed().await?;
+        let resp = conn.round_trip(&req).await?;
 
         let (result, new_cas_info) =
             response::parse_execute(&resp, &self.columns, self.statement_type, proto_version)?;
@@ -564,6 +621,7 @@ impl Statement {
         if self.closed {
             return Ok(());
         }
+        self.check_owner(client)?;
         self.closed = true;
         if self.query_handle > 0 {
             client.close_query_handle(self.query_handle).await;
@@ -638,213 +696,9 @@ fn parse_simple_response(data: &[u8]) -> Result<[u8; SIZE_CAS_INFO], Error> {
     Ok(cas_info)
 }
 
-/// Interpolate bind parameters into the SQL string using client-side substitution.
-fn interpolate_params(sql: &str, params: &[Value]) -> String {
-    if params.is_empty() {
-        return sql.to_string();
-    }
-
-    let mut result = String::with_capacity(sql.len() + params.len() * 16);
-    let mut param_idx = 0;
-    let mut chars = sql.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '?' && param_idx < params.len() {
-            result.push_str(&format_value(&params[param_idx]));
-            param_idx += 1;
-        } else if ch == '\'' {
-            // Skip through string literals without replacing ? inside them
-            result.push(ch);
-            for inner in chars.by_ref() {
-                result.push(inner);
-                if inner == '\'' {
-                    break;
-                }
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
-
-/// Format a Value as a SQL literal.
-fn format_value(value: &Value) -> String {
-    match value {
-        Value::Null => "NULL".to_string(),
-        Value::Bool(v) => if *v { "1" } else { "0" }.to_string(),
-        Value::Short(v) => v.to_string(),
-        Value::Int(v) => v.to_string(),
-        Value::Long(v) => v.to_string(),
-        Value::Float(v) => v.to_string(),
-        Value::Double(v) => v.to_string(),
-        Value::String(v) => {
-            let escaped = v.replace('\'', "''");
-            format!("'{escaped}'")
-        }
-        Value::Bytes(v) => {
-            let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
-            format!("X'{hex}'")
-        }
-        Value::Date { year, month, day } => {
-            format!("DATE'{year:04}-{month:02}-{day:02}'")
-        }
-        Value::Time {
-            hour,
-            minute,
-            second,
-        } => {
-            format!("TIME'{hour:02}:{minute:02}:{second:02}'")
-        }
-        Value::Timestamp {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-        } => {
-            format!("TIMESTAMP'{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}'")
-        }
-        Value::Datetime {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            ms,
-        } => {
-            format!(
-                "DATETIME'{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{ms:03}'"
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_interpolate_no_params() {
-        let sql = "SELECT * FROM t";
-        assert_eq!(interpolate_params(sql, &[]), sql);
-    }
-
-    #[test]
-    fn test_interpolate_int_param() {
-        let sql = "SELECT * FROM t WHERE id = ?";
-        let result = interpolate_params(sql, &[Value::Int(42)]);
-        assert_eq!(result, "SELECT * FROM t WHERE id = 42");
-    }
-
-    #[test]
-    fn test_interpolate_string_param() {
-        let sql = "INSERT INTO t (name) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::from("hello")]);
-        assert_eq!(result, "INSERT INTO t (name) VALUES ('hello')");
-    }
-
-    #[test]
-    fn test_interpolate_string_with_quotes() {
-        let sql = "INSERT INTO t (name) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::from("it's")]);
-        assert_eq!(result, "INSERT INTO t (name) VALUES ('it''s')");
-    }
-
-    #[test]
-    fn test_interpolate_null() {
-        let sql = "INSERT INTO t (name) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::Null]);
-        assert_eq!(result, "INSERT INTO t (name) VALUES (NULL)");
-    }
-
-    #[test]
-    fn test_interpolate_multiple_params() {
-        let sql = "INSERT INTO t (a, b, c) VALUES (?, ?, ?)";
-        let result = interpolate_params(
-            sql,
-            &[
-                Value::Int(1),
-                Value::from("two"),
-                Value::Double(std::f64::consts::PI),
-            ],
-        );
-        assert_eq!(
-            result,
-            format!(
-                "INSERT INTO t (a, b, c) VALUES (1, 'two', {})",
-                std::f64::consts::PI
-            )
-        );
-    }
-
-    #[test]
-    fn test_interpolate_preserves_quoted_question_mark() {
-        let sql = "SELECT * FROM t WHERE name = '?' AND id = ?";
-        let result = interpolate_params(sql, &[Value::Int(1)]);
-        assert_eq!(result, "SELECT * FROM t WHERE name = '?' AND id = 1");
-    }
-
-    #[test]
-    fn test_format_value_bool() {
-        assert_eq!(format_value(&Value::Bool(true)), "1");
-        assert_eq!(format_value(&Value::Bool(false)), "0");
-    }
-
-    #[test]
-    fn test_format_value_bytes() {
-        let result = format_value(&Value::Bytes(vec![0xCA, 0xFE]));
-        assert_eq!(result, "X'cafe'");
-    }
-
-    #[test]
-    fn test_format_value_date() {
-        let result = format_value(&Value::Date {
-            year: 2024,
-            month: 6,
-            day: 15,
-        });
-        assert_eq!(result, "DATE'2024-06-15'");
-    }
-
-    #[test]
-    fn test_format_value_time() {
-        let result = format_value(&Value::Time {
-            hour: 14,
-            minute: 30,
-            second: 45,
-        });
-        assert_eq!(result, "TIME'14:30:45'");
-    }
-
-    #[test]
-    fn test_format_value_timestamp() {
-        let result = format_value(&Value::Timestamp {
-            year: 2024,
-            month: 6,
-            day: 15,
-            hour: 14,
-            minute: 30,
-            second: 45,
-        });
-        assert_eq!(result, "TIMESTAMP'2024-06-15 14:30:45'");
-    }
-
-    #[test]
-    fn test_format_value_datetime() {
-        let result = format_value(&Value::Datetime {
-            year: 2024,
-            month: 6,
-            day: 15,
-            hour: 14,
-            minute: 30,
-            second: 45,
-            ms: 123,
-        });
-        assert_eq!(result, "DATETIME'2024-06-15 14:30:45.123'");
-    }
 
     #[test]
     fn test_parse_simple_response_success() {
@@ -965,10 +819,222 @@ mod tests {
             bind_count: 3,
             columns: vec![],
             closed: false,
-            sql: String::new(),
+            session: 0,
         };
         assert_eq!(stmt.bind_count(), 3);
         assert_eq!(stmt.statement_type(), StatementType::Select);
         assert!(stmt.columns().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_framing_error_closes_the_client_and_nothing_is_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.write_all(&u32::MAX.to_be_bytes()).await;
+            let mut rest = Vec::new();
+            let _ = sock.read_to_end(&mut rest).await;
+            rest.len()
+        });
+        let mut conn =
+            AsyncConnection::connect("127.0.0.1", port, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        assert!(conn.recv_framed().await.is_err());
+        let mut client = Client {
+            conn: Some(conn),
+            auto_commit: true,
+            in_transaction: false,
+            session: 0,
+            proto_version: 0,
+        };
+
+        assert!(client.is_closed());
+        assert!(matches!(
+            client.query("SELECT 1", &[]).await,
+            Err(Error::ConnectionClosed)
+        ));
+        assert!(
+            client.conn.is_none(),
+            "the broken connection must be dropped"
+        );
+        assert_eq!(server.await.unwrap(), 0, "no SQL may reach the server");
+    }
+
+    /// A local CAS peer. It reads the first request, runs `reply`, then counts
+    /// every byte the client sends afterwards (a retry or a next request).
+    async fn cancel_peer<F, Fut>(reply: F) -> (Client, tokio::task::JoinHandle<usize>)
+    where
+        F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = tokio::net::TcpStream> + Send,
+    {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read exactly one framed request: [DATA_LENGTH][CAS_INFO + body].
+            let mut len = [0u8; 4];
+            sock.read_exact(&mut len).await.unwrap();
+            let mut request = vec![0u8; u32::from_be_bytes(len) as usize + 4];
+            sock.read_exact(&mut request).await.unwrap();
+            let mut sock = reply(sock).await;
+            let mut rest = Vec::new();
+            let _ = sock.read_to_end(&mut rest).await;
+            rest.len()
+        });
+        let conn = AsyncConnection::connect("127.0.0.1", port, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let client = Client {
+            conn: Some(conn),
+            auto_commit: false,
+            in_transaction: false,
+            session: 0,
+            proto_version: 0,
+        };
+        (client, peer)
+    }
+
+    async fn assert_retired(mut client: Client, peer: tokio::task::JoinHandle<usize>) {
+        assert!(
+            client.is_closed(),
+            "an interrupted request must retire the session"
+        );
+        assert!(matches!(
+            client.commit().await,
+            Err(Error::ConnectionClosed)
+        ));
+        assert!(client.conn.is_none());
+        assert_eq!(
+            peer.await.unwrap(),
+            0,
+            "nothing may be sent or replayed afterwards"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeout_before_the_response_retires_the_session() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, peer) = cancel_peer(|mut sock| async move {
+            // Leave the response unsent past the caller's timeout, then close.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = sock.shutdown().await;
+            sock
+        })
+        .await;
+
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(50), client.commit()).await;
+        assert!(
+            outcome.is_err(),
+            "the request must still be waiting for its response"
+        );
+        assert_retired(client, peer).await;
+    }
+
+    #[tokio::test]
+    async fn a_timeout_in_the_middle_of_a_response_retires_the_session() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, peer) = cancel_peer(|mut sock| async move {
+            // Header and half a body, then silence.
+            let _ = sock.write_all(&[0, 0, 0, 8, 0, 0, 0, 0, 1, 2]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = sock.shutdown().await;
+            sock
+        })
+        .await;
+
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(50), client.commit()).await;
+        assert!(outcome.is_err());
+        assert_retired(client, peer).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_is_not_sent_on_a_retired_session() {
+        let (mut client, peer) = cancel_peer(|sock| async move { sock }).await;
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(50), client.commit()).await;
+        assert!(outcome.is_err());
+
+        client.close_query_handle(1).await;
+
+        assert!(client.conn.is_none(), "the retired session must be dropped");
+        assert_eq!(peer.await.unwrap(), 0, "no cleanup request may be sent");
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_before_it_starts_leaves_the_session_usable() {
+        let (mut client, _peer) = cancel_peer(|sock| async move { sock }).await;
+        drop(client.commit()); // never polled: no I/O happened
+        assert!(!client.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_completed_exchange_keeps_the_session_usable() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, _peer) = cancel_peer(|mut sock| async move {
+            // END_TRAN reply: DATA_LENGTH 4 = result code only; CAS_INFO, then 0.
+            let _ = sock.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]).await;
+            sock
+        })
+        .await;
+        client.commit().await.unwrap();
+        assert!(!client.is_closed());
+    }
+
+    fn closed_client(session: u64) -> Client {
+        Client {
+            conn: None,
+            auto_commit: true,
+            in_transaction: false,
+            session,
+            proto_version: 0,
+        }
+    }
+
+    fn statement_on(session: u64) -> Statement {
+        Statement {
+            query_handle: 7,
+            statement_type: StatementType::Select,
+            bind_count: 0,
+            columns: vec![],
+            closed: false,
+            session,
+        }
+    }
+
+    fn is_wrong_session(err: &Error) -> bool {
+        matches!(err, Error::Protocol(ProtocolError::InvalidPacket(m)) if m.contains("different client session"))
+    }
+
+    #[tokio::test]
+    async fn test_statement_refuses_a_different_session() {
+        let mut other = closed_client(2);
+        let mut stmt = statement_on(1);
+
+        // The ownership check runs before any I/O or connection check.
+        assert!(is_wrong_session(
+            &stmt.execute(&mut other, &[]).await.unwrap_err()
+        ));
+        assert!(is_wrong_session(
+            &stmt.query_with(&mut other, &[]).await.unwrap_err()
+        ));
+        assert!(is_wrong_session(&stmt.close(&mut other).await.unwrap_err()));
+        // A refused close must not mark the statement closed: its owner can still close it.
+        assert!(!stmt.closed);
+        assert_eq!(stmt.query_handle, 7);
+
+        // The owning session is accepted by the check (it then fails on the dead connection).
+        let mut owner = closed_client(1);
+        assert!(matches!(
+            stmt.execute(&mut owner, &[]).await.unwrap_err(),
+            Error::ConnectionClosed
+        ));
     }
 }
