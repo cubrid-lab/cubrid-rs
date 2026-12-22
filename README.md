@@ -9,10 +9,8 @@
 **Native Rust database driver for CUBRID** — built by reverse-engineering the CAS wire protocol. Pure Rust, no FFI, sync + async.
 
 <!-- BADGES:START -->
-[![crates.io](https://img.shields.io/crates/v/cubrid-client.svg)](https://crates.io/crates/cubrid-client)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![CI](https://github.com/cubrid-lab/cubrid-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/cubrid-lab/cubrid-rs/actions/workflows/ci.yml)
-[![Coverage](https://img.shields.io/badge/coverage-95.11%25-brightgreen.svg)](https://github.com/cubrid-lab/cubrid-rs)
 [![license](https://img.shields.io/github/license/cubrid-lab/cubrid-rs)](https://github.com/cubrid-lab/cubrid-rs/blob/main/LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/cubrid-lab/cubrid-rs)](https://github.com/cubrid-lab/cubrid-rs)
 <!-- BADGES:END -->
@@ -38,28 +36,30 @@ The full reverse engineering story — methodology, discoveries, pitfalls, and p
 | **Sync + Async** | Native crates for both | Manual wrappers |
 | **Connection Pooling** | Native Rust pool crate | Manual management |
 | **Deployment** | Rust binary + crates only | Shared library dependency |
-| **Test Coverage** | 95.11% (366 tests) | Varies |
 
 `cubrid-rs` speaks the CUBRID CAS protocol directly over TCP with native Rust crates designed for modern sync and async services.
 
 ## Installation
 
-The following Cargo commands require the corresponding crates to be available in the registry. For a source checkout, see the [development setup guide](docs/DEVELOPMENT_SETUP.md). Parameterized examples also require `cubrid-protocol` as a direct dependency; async examples require Tokio with its runtime and macros features.
+The crates are **not published on crates.io**. Depend on a reviewed Git revision:
 
-```bash
-# Sync client
-cargo add cubrid-client
-
-# Async client (tokio)
-cargo add cubrid-tokio
-
-# Connection pool
-cargo add cubrid-pool
+```toml
+[dependencies]
+cubrid-client = { git = "https://github.com/cubrid-lab/cubrid-rs", rev = "<commit>" }    # blocking
+cubrid-tokio = { git = "https://github.com/cubrid-lab/cubrid-rs", rev = "<commit>" }     # async
+cubrid-pool = { git = "https://github.com/cubrid-lab/cubrid-rs", rev = "<commit>" }      # pools
+cubrid-protocol = { git = "https://github.com/cubrid-lab/cubrid-rs", rev = "<commit>" }  # `Value`
 ```
+
+Async examples also need Tokio with its `rt-multi-thread` and `macros` features.
 
 **Requirements**: Rust 1.85+
 
-Registry availability and package compatibility are separate from a workspace build; see [#37](https://github.com/cubrid-lab/cubrid-rs/issues/37).
+## Verified server support
+
+CI runs the live suite on CUBRID 11.4. The manual release preflight also ran it on
+11.2 and 11.0 ([run for 71106f4](https://github.com/cubrid-lab/cubrid-rs/actions/runs/51100746387)).
+Other versions are unverified. See [release policy](docs/RELEASE_POLICY.md).
 
 ## Quick Start — Sync Client
 
@@ -189,33 +189,37 @@ compiler) and `webpki-roots`; it links no CUBRID library.
 
 | Crate | Status | Description |
 |:---|:---|:---|
-| [`cubrid-protocol`](https://crates.io/crates/cubrid-protocol) | Implemented; pre-1.0 | CAS wire protocol codec — zero I/O dependencies |
-| [`cubrid-client`](https://crates.io/crates/cubrid-client) | Implemented; pre-1.0 | Synchronous client with full query/transaction support |
-| [`cubrid-tokio`](https://crates.io/crates/cubrid-tokio) | Implemented; pre-1.0 | Async client built on tokio |
-| [`cubrid-pool`](https://crates.io/crates/cubrid-pool) | Implemented; pre-1.0 | Sync and async connection pools with configurable limits |
+| [`cubrid-protocol`](crates/cubrid-protocol) | Implemented; pre-1.0 | CAS wire protocol codec — zero I/O dependencies |
+| [`cubrid-client`](crates/cubrid-client) | Implemented; pre-1.0 | Synchronous client with full query/transaction support |
+| [`cubrid-tokio`](crates/cubrid-tokio) | Implemented; pre-1.0 | Async client built on tokio |
+| [`cubrid-pool`](crates/cubrid-pool) | Implemented; pre-1.0 | Sync and async connection pools with configurable limits |
 
 ## Type Mapping
 
-| CUBRID | Rust | Notes |
+Result cells and parameters are `cubrid_protocol::value::Value`. The table shows
+how **results** are decoded. Parameters are bound by variant, not by the original
+column type: `Bool` as `SMALLINT`, `String` (including `NUMERIC` text) as `STRING`,
+`Bytes` (including a decoded `CLOB` or collection) as `VARBIT`, and the other
+variants as the type of the same name.
+
+| CUBRID | `Value` variant | Notes |
 |:---|:---|:---|
-| `SMALLINT` | `i16` | |
-| `INTEGER` | `i32` | |
-| `BIGINT` | `i64` | |
-| `FLOAT` | `f32` | |
-| `DOUBLE`, `MONETARY` | `f64` | |
-| `CHAR`, `VARCHAR`, `STRING` | `String` | |
-| `NCHAR`, `VARNCHAR` | `String` | |
-| `BIT`, `VARBIT` | `Vec<u8>` | |
-| `NUMERIC` | `String` | Preserves arbitrary precision |
-| `DATE` | `String` | `"YYYY-MM-DD"` |
-| `TIME` | `String` | `"HH:MM:SS"` |
-| `DATETIME` | `String` | `"YYYY-MM-DD HH:MM:SS.fff"` |
-| `TIMESTAMP` | `String` | `"YYYY-MM-DD HH:MM:SS"` |
-| `BLOB` | `Vec<u8>` | |
-| `CLOB` | `String` | |
-| `SET`, `MULTISET`, `SEQUENCE` | `Vec<Value>` | Nested type-tagged arrays |
-| `ENUM` | `String` | |
-| `OBJECT` | `String` | OID representation |
+| `NULL` | `Null` | |
+| — | `Bool` | never returned |
+| `SMALLINT` | `Short(i16)` | |
+| `INTEGER` | `Int(i32)` | |
+| `BIGINT` | `Long(i64)` | |
+| `FLOAT` | `Float(f32)` | |
+| `DOUBLE`, `MONETARY` | `Double(f64)` | |
+| `CHAR`, `VARCHAR`, `NCHAR`, `VARNCHAR`, `ENUM` | `String` | |
+| `NUMERIC` | `String` | decimal text, so no precision is lost |
+| `DATE` | `Date { year, month, day }` | |
+| `TIME` | `Time { hour, minute, second }` | |
+| `DATETIME` | `Datetime { ms, .. }` | |
+| `TIMESTAMP` | `Timestamp { .. }` | |
+| `BIT`, `VARBIT` | `Bytes` | |
+| `BLOB`, `CLOB` | `Bytes` | the raw value as received; no LOB API |
+| `SET`, `MULTISET`, `SEQUENCE`, `OBJECT` | `Bytes` | undecoded wire bytes |
 
 ## Architecture
 
@@ -238,8 +242,7 @@ flowchart TD
     G --> G2[PRD.md\nProduct requirements]
     G --> G3[TDD.md\nTechnical design decisions]
     G --> G4[ARCHITECTURE.md\nWorkspace + dependency graph]
-    G --> G5[ROADMAP.md\nRelease plan]
-    A --> H[examples/]
+    G --> G5[ROADMAP.md\nStatus and next steps]
 ```
 
 ```mermaid
@@ -277,7 +280,7 @@ flowchart LR
 | [PRD](docs/PRD.md) | Product requirements and phased plan |
 | [TDD](docs/TDD.md) | Technical design decisions |
 | [Architecture](docs/ARCHITECTURE.md) | Workspace and dependency graph |
-| [Roadmap](docs/ROADMAP.md) | Planned releases |
+| [Roadmap](docs/ROADMAP.md) | What is done, unverified and next |
 
 ## FAQ
 

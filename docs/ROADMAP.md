@@ -1,24 +1,34 @@
 # Roadmap
 
-The workspace currently declares version 0.1.0. Implementation does not imply verified compatibility or registry publication.
+The workspace declares version 0.1.0. Nothing is published on crates.io. Releases
+are incremental 0.x releases; there is no 1.0 target or date.
 
-## Current implementation
+## Implemented and tested
 
-- Native CAS framing and handshake, synchronous and Tokio clients, query/transaction APIs and sync/async pools exist in the workspace.
-- The current API, protocol correctness, cancellation, ownership and session lifecycle still require verification. See [design #34](https://github.com/cubrid-lab/cubrid-rs/issues/34).
+Each item has tests that run in CI. Where a live suite covers it, it runs on
+CUBRID 11.4 (and on 11.2 and 11.0 in the release preflight). Failure paths such as
+hostile frames, stalls and pool cancellation are covered only offline, against
+in-process peers.
 
-## Next: correctness and compatibility
+- CAS protocol codec with bounded frames and element counts (#59), fuzzed (#76).
+- Sync and Tokio clients: server-side parameter binding (#73), statement ownership
+  (#63), request deadlines (#74), session retirement on interrupted requests (#62),
+  recorded-session replay (#77).
+- Pools that keep capacity under cancellation (#60) and never share a transaction
+  between borrowers (#61).
+- Opt-in verified TLS (#75; 11.4 only).
+- Declared MSRV 1.85 (#33) and packaged crates that build from a clean consumer (#37).
 
-- [ ] Review the proposed release and architecture decisions and record explicit sign-off.
-- [x] Bound CAS frames (#59), preserve pool capacity (#60), isolate pooled sessions (#61), and retire interrupted Tokio sessions (#62).
-- [x] Use server-side parameter binding for direct queries (#73).
-- [ ] Finish prepared statement execution semantics (#63) and bound request deadlines (#74).
-- [x] Verify the declared Rust MSRV, 1.85 (#33), run development and CI on CUBRID 11.4 (#46), and prove two-session transaction visibility (#52).
+## Not implemented or not verified
 
-## Next: release candidate verification
+- LOB, collection and OID APIs: these values are returned as raw bytes.
+- A `Transaction` or borrowed `Statement` type; `Drop` does not close a statement.
+- Brokers that redirect to another port (untested on all platforms).
+- CUBRID versions other than 11.0, 11.2 and 11.4.
 
-- [ ] Verify supported real CUBRID versions and failure paths on the exact candidate commit (#37).
-- [ ] Validate versioned crate dependencies, package artifacts and clean external consumers (#37).
-- [ ] Reconcile release notes and provenance (#49).
+## Next, in dependency order
 
-No 1.0 date or registry publication is implied. Release decisions follow the reviewed repository policy and actual evidence.
+1. Record acceptance of the release and architecture decisions ([ADRs](adr/README.md), #34).
+2. Run the release preflight on a chosen candidate and publish 0.x crates in order
+   ([release policy](RELEASE_POLICY.md)); this needs an explicit maintainer decision.
+3. Decide the statement/transaction ownership types before any API stability claim.
