@@ -207,11 +207,18 @@ impl SyncPool {
             inner.active_count += 1;
             // Drop lock before connecting
             drop(inner);
-            match cubrid_client::Client::connect(&dsn) {
-                Ok(client) => Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner))),
+            let connected = cubrid_client::Client::connect(&dsn);
+            let mut inner = self.inner.lock().unwrap();
+            match connected {
+                // Closed while connecting: never hand out a lease after close.
+                Ok(client) if !inner.closed => {
+                    Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)))
+                }
+                Ok(_) => {
+                    inner.active_count -= 1;
+                    Err(Error::PoolClosed)
+                }
                 Err(e) => {
-                    // Decrement active count on failure
-                    let mut inner = self.inner.lock().unwrap();
                     inner.active_count -= 1;
                     Err(e.into())
                 }
@@ -848,5 +855,48 @@ mod tests {
         let status = pool.status().await;
         assert_eq!((status.active_count, status.idle_count), (0, 0));
         assert!(matches!(pool.get().await, Err(Error::PoolClosed)));
+    }
+
+    #[test]
+    fn a_connect_that_finishes_after_close_yields_no_sync_lease() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dsn = format!(
+            "cubrid://dba:@127.0.0.1:{}/testdb",
+            listener.local_addr().unwrap().port()
+        );
+        let (accepted_tx, accepted) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let broker = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 10];
+            sock.read_exact(&mut hello).unwrap();
+            accepted_tx.send(()).unwrap();
+            gate.recv().unwrap(); // hold the handshake until the pool is closed
+            sock.write_all(&[0, 0, 0, 0]).unwrap();
+            let mut open_db = [0u8; 628];
+            sock.read_exact(&mut open_db).unwrap();
+            let mut reply = vec![0, 0, 0, 24, 1, 0, 0, 0, 0, 0, 0, 0];
+            let mut info = [0u8; 16];
+            info[4] = 0x47;
+            reply.extend_from_slice(&info);
+            reply.extend_from_slice(&[0, 0, 0, 1]);
+            sock.write_all(&reply).unwrap();
+            let _ = sock.read_to_end(&mut Vec::new());
+        });
+
+        let pool = std::sync::Arc::new(SyncPool::new(one_slot(dsn)).unwrap());
+        let getter = {
+            let pool = std::sync::Arc::clone(&pool);
+            std::thread::spawn(move || pool.get().map(|_| ()))
+        };
+        accepted.recv().unwrap();
+        pool.close();
+        release.send(()).unwrap();
+
+        assert!(matches!(getter.join().unwrap(), Err(Error::PoolClosed)));
+        assert_eq!(pool.status().active_count, 0);
+        broker.join().unwrap();
     }
 }

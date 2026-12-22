@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 
 ### Fixed
+- `SyncPool::get` no longer lends a connection that finished connecting after the
+  pool was closed.
 - Hostile element counts in CAS replies are rejected instead of aborting the
   process on allocation; negative FETCH and row counts no longer loop or overflow (#76).
 - Oversized or truncated CAS response frames are rejected and close the client (#59).
