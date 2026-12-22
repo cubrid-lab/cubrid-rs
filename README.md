@@ -10,7 +10,7 @@
 
 <!-- BADGES:START -->
 [![crates.io](https://img.shields.io/crates/v/cubrid-client.svg)](https://crates.io/crates/cubrid-client)
-[![Rust 1.75+](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![CI](https://github.com/cubrid-lab/cubrid-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/cubrid-lab/cubrid-rs/actions/workflows/ci.yml)
 [![Coverage](https://img.shields.io/badge/coverage-95.11%25-brightgreen.svg)](https://github.com/cubrid-lab/cubrid-rs)
 [![license](https://img.shields.io/github/license/cubrid-lab/cubrid-rs)](https://github.com/cubrid-lab/cubrid-rs/blob/main/LICENSE)
@@ -24,7 +24,7 @@ cubrid-rs was not built from an official protocol specification — **none exist
 The full reverse engineering story — methodology, discoveries, pitfalls, and protocol details — is documented in **[PROTOCOL_RESEARCH.md](docs/PROTOCOL_RESEARCH.md)**.
 
 **Key discoveries include:**
-- The `FC=41` (PrepareAndExecute) function code doesn't support server-side bind parameters — requiring client-side SQL interpolation
+- The `FC=41` (PrepareAndExecute) function code doesn't carry bind parameters; parameterized calls use `FC=2` + `FC=3`, where the bind values follow the fixed arguments as `(type, value)` pairs
 - Stored procedure results embed actual type codes inside value data (column metadata reports NULL type)
 - Two distinct write families (`write_*` raw vs `add_*` length-prefixed) that cause silent data corruption when confused
 - A gap in the DataType enum (no type code 20) that's intentional, not a bug
@@ -57,7 +57,9 @@ cargo add cubrid-tokio
 cargo add cubrid-pool
 ```
 
-**Toolchain:** The manifests declare Rust 1.75; CI currently tests Rust 1.85 and stable. Minimum-version verification is tracked in [#33](https://github.com/cubrid-lab/cubrid-rs/issues/33). Registry availability and package compatibility are separate from a workspace build; see [#37](https://github.com/cubrid-lab/cubrid-rs/issues/37).
+**Requirements**: Rust 1.85+
+
+Registry availability and package compatibility are separate from a workspace build; see [#37](https://github.com/cubrid-lab/cubrid-rs/issues/37).
 
 ## Quick Start — Sync Client
 
@@ -224,7 +226,7 @@ Use the DSN format: `cubrid://[user[:password]]@host[:port]/database`.
 
 ### What Rust version is required?
 
-The declared minimum is Rust 1.75; current CI runs 1.85 and stable. Actual minimum-version verification is tracked in [#33](https://github.com/cubrid-lab/cubrid-rs/issues/33).
+Rust 1.85 or later. CI builds and tests 1.85 and stable.
 
 ### Does cubrid-rs require unsafe code?
 

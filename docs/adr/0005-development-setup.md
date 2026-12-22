@@ -11,7 +11,7 @@ A correct CUBRID design and test-first workflow can still fail when contributors
 
 ## Decision
 
-Use Cargo/Rustfmt/Clippy from a toolchain compatible with the workspace's declared Rust 1.75 MSRV, without claiming CI currently tests that minimum (it runs 1.85 and stable). Keep four crates and workspace dependencies in native Cargo structure; use `cargo fmt --all -- --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace --lib` for offline setup. CUBRID 11.2/11.0 ignored live tests are separate and must execute real SQL. Package dry-run and registry dependency graph are required before 1.0, not automatically changed by this setup ADR.
+Use Cargo/Rustfmt/Clippy from a toolchain compatible with the workspace's declared Rust 1.85 MSRV (CI builds and runs unit tests on 1.85 and stable; `scripts/check_msrv_sync.py` guards the declaration against drift). Keep four crates and workspace dependencies in native Cargo structure; use `cargo fmt --all -- --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace --lib` for offline setup. CUBRID 11.2/11.0 ignored live tests are separate and must execute real SQL. Package dry-run and registry dependency graph are required before 1.0, not automatically changed by this setup ADR.
 
 - Maintain a **single repository-local onboarding guide** [DEVELOPMENT_SETUP.md](../DEVELOPMENT_SETUP.md) that names the actual install/build/offline/live-CUBRID/publish-consumer steps, without requiring other-language package tools.
 - Use the repo's checked-in lockfile or module manifest and keep dependency update/publishing workflows separately reviewed. Do not blindly regenerate a lockfile or raise a published runtime floor to fix a development-tool problem.

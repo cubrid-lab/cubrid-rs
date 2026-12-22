@@ -10,9 +10,10 @@ The workspace currently declares version 0.1.0. Implementation does not imply ve
 ## Next: correctness and compatibility
 
 - [ ] Review the proposed release and architecture decisions and record explicit sign-off.
-- [ ] Bound CAS frames (#59), preserve pool capacity (#60), isolate pooled sessions (#61), and retire interrupted sessions (#62).
-- [ ] Clarify statement execution and session ownership (#63).
-- [ ] Verify declared Rust MSRV (#33), move the default development target to CUBRID 11.4 (#46; `docker-compose.yml` still defaults to 11.2), and independent transaction visibility (#52).
+- [x] Bound CAS frames (#59), preserve pool capacity (#60), isolate pooled sessions (#61), and retire interrupted Tokio sessions (#62).
+- [x] Use server-side parameter binding for direct queries (#73).
+- [ ] Finish prepared statement execution semantics (#63) and bound request deadlines (#74).
+- [x] Verify the declared Rust MSRV, 1.85 (#33), run development and CI on CUBRID 11.4 (#46), and prove two-session transaction visibility (#52).
 
 ## Next: release candidate verification
 

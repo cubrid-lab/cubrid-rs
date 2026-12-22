@@ -56,20 +56,17 @@ pub fn write_execute(
     w.add_int(0); // max_col_size
     w.add_int(0); // max_row_size
 
-    // Bind parameters
-    let bind_data = encode_bind_params(args);
-    if bind_data.is_empty() {
-        w.write_int(0); // raw int32(0) = no bind params
-    } else {
-        w.add_bytes(&bind_data);
-    }
-
-    w.write_int(1); // bind_mode_count (raw)
-    w.write_byte(fetch_flag); // fetch flag (raw)
+    // The CAS server reads the fixed arguments first and the bind values last
+    // (`fn_execute_internal`, `cas_function.c`): `param_mode` is a separate,
+    // empty argument, and each bind value is a (type, value) argument pair.
+    w.write_int(0); // param_mode: empty (all parameters are IN)
+    w.write_int(1); // fetch_flag argument length (raw)
+    w.write_byte(fetch_flag);
     w.add_byte(if auto_commit { 1 } else { 0 });
     w.add_byte(1); // forward_only
     w.add_cache_time();
     w.add_int(0); // query timeout
+    w.write_raw_bytes(&encode_bind_params(args));
 
     PacketWriter::build_request(w.as_bytes(), cas_info)
 }
@@ -106,15 +103,43 @@ pub fn write_get_last_insert_id(cas_info: &[u8; SIZE_CAS_INFO]) -> Vec<u8> {
     PacketWriter::build_request(w.as_bytes(), cas_info)
 }
 
+/// Validate parameters against a prepared statement before anything is sent.
+///
+/// - The count must equal the statement's placeholder count (`bind_count` from
+///   the Prepare response); a wrong number of bind values would make the server
+///   misread the request.
+/// - An empty byte string is rejected: the server reads a zero-length value
+///   argument as NULL, so it would be stored as NULL instead of as an empty value.
+pub fn check_bind_params(expected: i32, params: &[Value]) -> Result<(), crate::ProtocolError> {
+    if !usize::try_from(expected).is_ok_and(|n| n == params.len()) {
+        return Err(crate::ProtocolError::InvalidPacket(format!(
+            "statement has {expected} parameter(s) but {} were supplied",
+            params.len()
+        )));
+    }
+    if let Some(i) = params
+        .iter()
+        .position(|p| matches!(p, Value::Bytes(b) if b.is_empty()))
+    {
+        return Err(crate::ProtocolError::InvalidPacket(format!(
+            "parameter {} is an empty byte string, which the server would read as NULL",
+            i + 1
+        )));
+    }
+    Ok(())
+}
+
 /// Encode bind parameters into wire format.
 ///
-/// Each parameter is encoded as:
-/// - NULL: `[i32(0)]`
-/// - Non-null: `[i32(1 + value_size)] [u8 type_code] [value_bytes]`
+/// Each parameter becomes two request arguments, as the CAS server expects
+/// them after the fixed `Execute` arguments:
+/// - a type argument `[i32(1)] [u8 type_code]`
+/// - a value argument `[i32(len)] [value_bytes]`; NULL is type `Null` with an
+///   empty value argument.
+///
+/// The returned bytes are only the pairs; [`write_execute`] appends them in the
+/// correct position.
 pub fn encode_bind_params(params: &[Value]) -> Vec<u8> {
-    if params.is_empty() {
-        return Vec::new();
-    }
     let mut w = PacketWriter::with_capacity(params.len() * 16);
     for param in params {
         encode_one_param(&mut w, param);
@@ -125,60 +150,74 @@ pub fn encode_bind_params(params: &[Value]) -> Vec<u8> {
 fn encode_one_param(w: &mut PacketWriter, value: &Value) {
     match value {
         Value::Null => {
-            w.write_int(0); // raw int32(0) = NULL
+            w.add_byte(DataType::Null as u8);
+            w.add_null();
         }
         Value::Bool(v) => {
-            w.write_int((1 + SIZE_SHORT) as i32); // 3
-            w.write_byte(DataType::Short as u8);
-            w.write_short(if *v { 1 } else { 0 });
+            w.add_byte(DataType::Short as u8);
+            w.add_short(i16::from(*v));
         }
         Value::Short(v) => {
-            w.write_int((1 + SIZE_SHORT) as i32);
-            w.write_byte(DataType::Short as u8);
-            w.write_short(*v);
+            w.add_byte(DataType::Short as u8);
+            w.add_short(*v);
         }
         Value::Int(v) => {
-            w.write_int((1 + SIZE_INT) as i32); // 5
-            w.write_byte(DataType::Int as u8);
-            w.write_int(*v);
+            w.add_byte(DataType::Int as u8);
+            w.add_int(*v);
         }
         Value::Long(v) => {
-            w.write_int((1 + SIZE_LONG) as i32); // 9
-            w.write_byte(DataType::Bigint as u8);
-            w.write_long(*v);
+            w.add_byte(DataType::Bigint as u8);
+            w.add_long(*v);
         }
         Value::Float(v) => {
-            w.write_int((1 + SIZE_FLOAT) as i32); // 5
-            w.write_byte(DataType::Float as u8);
-            w.write_float(*v);
+            w.add_byte(DataType::Float as u8);
+            w.add_float(*v);
         }
         Value::Double(v) => {
-            w.write_int((1 + SIZE_DOUBLE) as i32); // 9
-            w.write_byte(DataType::Double as u8);
-            w.write_double(*v);
+            w.add_byte(DataType::Double as u8);
+            w.add_double(*v);
         }
         Value::String(v) => {
-            let bytes = v.as_bytes();
-            w.write_int((1 + bytes.len() + 1) as i32); // type + string + null
-            w.write_byte(DataType::String as u8);
-            w.write_raw_bytes(bytes);
-            w.write_byte(0x00); // null terminator
+            w.add_byte(DataType::String as u8);
+            w.write_null_term_string(v); // [len + 1] [bytes] [NUL]
         }
         Value::Bytes(v) => {
-            w.write_int((1 + v.len()) as i32);
-            w.write_byte(DataType::VarBit as u8);
-            w.write_raw_bytes(v);
+            w.add_byte(DataType::VarBit as u8);
+            w.add_bytes(v);
         }
         Value::Date { year, month, day } => {
-            w.write_int((1 + SIZE_DATETIME) as i32); // 15
-            w.write_byte(DataType::Datetime as u8);
+            w.add_byte(DataType::Date as u8);
+            w.write_int(3 * SIZE_SHORT as i32);
             w.write_short(*year);
             w.write_short(*month);
             w.write_short(*day);
-            w.write_short(0); // hour
-            w.write_short(0); // minute
-            w.write_short(0); // second
-            w.write_short(0); // ms
+        }
+        Value::Time {
+            hour,
+            minute,
+            second,
+        } => {
+            // The server reads a TIME after skipping a year/month/day prefix
+            // (`net_arg_get_time` in `cas_net_buf.c`), so it is sent as six shorts.
+            w.add_byte(DataType::Time as u8);
+            w.write_int(6 * SIZE_SHORT as i32);
+            for v in [&0, &0, &0, hour, minute, second] {
+                w.write_short(*v);
+            }
+        }
+        Value::Timestamp {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        } => {
+            w.add_byte(DataType::Timestamp as u8);
+            w.write_int(6 * SIZE_SHORT as i32);
+            for v in [year, month, day, hour, minute, second] {
+                w.write_short(*v);
+            }
         }
         Value::Datetime {
             year,
@@ -189,48 +228,11 @@ fn encode_one_param(w: &mut PacketWriter, value: &Value) {
             second,
             ms,
         } => {
-            w.write_int((1 + SIZE_DATETIME) as i32); // 15
-            w.write_byte(DataType::Datetime as u8);
-            w.write_short(*year);
-            w.write_short(*month);
-            w.write_short(*day);
-            w.write_short(*hour);
-            w.write_short(*minute);
-            w.write_short(*second);
-            w.write_short(*ms);
-        }
-        Value::Time {
-            hour,
-            minute,
-            second,
-        } => {
-            w.write_int((1 + SIZE_DATETIME) as i32); // 15
-            w.write_byte(DataType::Time as u8);
-            w.write_short(0); // year
-            w.write_short(0); // month
-            w.write_short(0); // day
-            w.write_short(*hour);
-            w.write_short(*minute);
-            w.write_short(*second);
-            w.write_short(0); // ms
-        }
-        Value::Timestamp {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-        } => {
-            w.write_int((1 + SIZE_DATETIME) as i32); // 15
-            w.write_byte(DataType::Timestamp as u8);
-            w.write_short(*year);
-            w.write_short(*month);
-            w.write_short(*day);
-            w.write_short(*hour);
-            w.write_short(*minute);
-            w.write_short(*second);
-            w.write_short(0); // ms
+            w.add_byte(DataType::Datetime as u8);
+            w.write_int(SIZE_DATETIME as i32);
+            for v in [year, month, day, hour, minute, second, ms] {
+                w.write_short(*v);
+            }
         }
     }
 }
@@ -293,177 +295,162 @@ mod tests {
         assert!(encode_bind_params(&[]).is_empty());
     }
 
-    #[test]
-    fn test_encode_bind_null() {
-        let data = encode_bind_params(&[Value::Null]);
-        assert_eq!(data, 0i32.to_be_bytes());
-    }
-
-    #[test]
-    fn test_encode_bind_bool() {
-        let data = encode_bind_params(&[Value::Bool(true)]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&3i32.to_be_bytes()); // 1 + 2
-        expected.push(DataType::Short as u8);
-        expected.extend_from_slice(&1i16.to_be_bytes());
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn test_encode_bind_long() {
-        let data = encode_bind_params(&[Value::Long(42)]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&9i32.to_be_bytes()); // 1 + 8
-        expected.push(DataType::Bigint as u8);
-        expected.extend_from_slice(&42i64.to_be_bytes());
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn test_encode_bind_string() {
-        let data = encode_bind_params(&[Value::String("hi".to_string())]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&4i32.to_be_bytes()); // 1 + 2 + 1
-        expected.push(DataType::String as u8);
-        expected.extend_from_slice(b"hi");
-        expected.push(0x00);
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn test_encode_bind_bytes() {
-        let data = encode_bind_params(&[Value::Bytes(vec![0xAA, 0xBB])]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&3i32.to_be_bytes()); // 1 + 2
-        expected.push(DataType::VarBit as u8);
-        expected.extend_from_slice(&[0xAA, 0xBB]);
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn test_encode_bind_double() {
-        let data = encode_bind_params(&[Value::Double(std::f64::consts::PI)]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&9i32.to_be_bytes());
-        expected.push(DataType::Double as u8);
-        expected.extend_from_slice(&std::f64::consts::PI.to_be_bytes());
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn test_encode_bind_datetime() {
-        let data = encode_bind_params(&[Value::Datetime {
-            year: 2024,
-            month: 3,
-            day: 15,
-            hour: 10,
-            minute: 30,
-            second: 45,
-            ms: 123,
-        }]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&15i32.to_be_bytes()); // 1 + 14
-        expected.push(DataType::Datetime as u8);
-        for v in [2024i16, 3, 15, 10, 30, 45, 123] {
-            expected.extend_from_slice(&v.to_be_bytes());
+    /// Split a request payload (after the 8-byte header and function code) into
+    /// its length-prefixed arguments.
+    fn split_args(req: &[u8]) -> Vec<Vec<u8>> {
+        let mut args = Vec::new();
+        let mut pos = 9; // DATA_LENGTH(4) + CAS_INFO(4) + function code(1)
+        while pos < req.len() {
+            let len = i32::from_be_bytes(req[pos..pos + 4].try_into().unwrap()) as usize;
+            args.push(req[pos + 4..pos + 4 + len].to_vec());
+            pos += 4 + len;
         }
-        assert_eq!(data, expected);
+        assert_eq!(pos, req.len(), "arguments must tile the payload exactly");
+        args
+    }
+
+    /// The CAS server (`fn_execute_internal` in `cas_function.c`) reads the fixed
+    /// arguments first (handle, flag, max_col_size, max_row, param_mode,
+    /// fetch_flag, auto_commit, forward_only, cache_time, query_timeout) and only
+    /// then the bind values, as `(type, value)` argument pairs.
+    #[test]
+    fn test_execute_places_bind_pairs_after_the_fixed_arguments() {
+        let cas = [0; SIZE_CAS_INFO];
+        let none = split_args(&write_execute(7, StatementType::Select, &[], true, &cas));
+        assert_eq!(none.len(), 10, "ten fixed arguments and no binds");
+
+        let params = [Value::Int(41), Value::from("x'")];
+        let args = split_args(&write_execute(
+            7,
+            StatementType::Select,
+            &params,
+            true,
+            &cas,
+        ));
+        assert_eq!(args.len(), 10 + 2 * params.len());
+        assert_eq!(
+            args[..10],
+            none[..10],
+            "fixed arguments do not depend on binds"
+        );
+        assert!(args[4].is_empty(), "param_mode stays empty");
+        assert_eq!(args[10], vec![DataType::Int as u8]);
+        assert_eq!(args[11], 41i32.to_be_bytes());
+        assert_eq!(args[12], vec![DataType::String as u8]);
+        assert_eq!(args[13], b"x'\0");
     }
 
     #[test]
-    fn test_encode_multiple_params() {
-        let params = vec![
-            Value::Int(42),
-            Value::String("hello".to_string()),
-            Value::Null,
+    fn test_execute_encodes_each_value_as_a_type_and_a_value_argument() {
+        let cas = [0; SIZE_CAS_INFO];
+        let cases: Vec<(Value, DataType, Vec<u8>)> = vec![
+            (Value::Null, DataType::Null, vec![]),
+            (
+                Value::Short(-2),
+                DataType::Short,
+                (-2i16).to_be_bytes().to_vec(),
+            ),
+            (
+                Value::Bool(true),
+                DataType::Short,
+                1i16.to_be_bytes().to_vec(),
+            ),
+            (
+                Value::Long(1 << 40),
+                DataType::Bigint,
+                (1i64 << 40).to_be_bytes().to_vec(),
+            ),
+            (
+                Value::Float(1.5),
+                DataType::Float,
+                1.5f32.to_be_bytes().to_vec(),
+            ),
+            (
+                Value::Double(2.5),
+                DataType::Double,
+                2.5f64.to_be_bytes().to_vec(),
+            ),
+            (Value::Bytes(vec![1, 2, 3]), DataType::VarBit, vec![1, 2, 3]),
+            (
+                Value::Date {
+                    year: 2024,
+                    month: 2,
+                    day: 29,
+                },
+                DataType::Date,
+                [2024i16, 2, 29]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect(),
+            ),
+            (
+                Value::Time {
+                    hour: 1,
+                    minute: 2,
+                    second: 3,
+                },
+                DataType::Time,
+                [0i16, 0, 0, 1, 2, 3]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect(),
+            ),
+            (
+                Value::Timestamp {
+                    year: 2024,
+                    month: 2,
+                    day: 29,
+                    hour: 1,
+                    minute: 2,
+                    second: 3,
+                },
+                DataType::Timestamp,
+                [2024i16, 2, 29, 1, 2, 3]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect(),
+            ),
+            (
+                Value::Datetime {
+                    year: 2024,
+                    month: 2,
+                    day: 29,
+                    hour: 1,
+                    minute: 2,
+                    second: 3,
+                    ms: 456,
+                },
+                DataType::Datetime,
+                [2024i16, 2, 29, 1, 2, 3, 456]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect(),
+            ),
         ];
-        let data = encode_bind_params(&params);
-        // Should contain all three params sequentially
-        assert!(!data.is_empty());
-
-        // Verify first param: Int(42) = i32(5) + DataType::Int + i32(42)
-        let size = i32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-        assert_eq!(size, 5); // 1 + 4
-    }
-
-    #[test]
-    fn test_encode_bind_int() {
-        let data = encode_bind_params(&[Value::Int(42)]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&5i32.to_be_bytes()); // 1 + 4
-        expected.push(DataType::Int as u8);
-        expected.extend_from_slice(&42i32.to_be_bytes());
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn test_encode_bind_short() {
-        let data = encode_bind_params(&[Value::Short(100)]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&3i32.to_be_bytes()); // 1 + 2
-        expected.push(DataType::Short as u8);
-        expected.extend_from_slice(&100i16.to_be_bytes());
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn test_encode_bind_float() {
-        let data = encode_bind_params(&[Value::Float(1.5)]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&5i32.to_be_bytes()); // 1 + 4
-        expected.push(DataType::Float as u8);
-        expected.extend_from_slice(&1.5f32.to_be_bytes());
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn test_encode_bind_date() {
-        let data = encode_bind_params(&[Value::Date {
-            year: 2024,
-            month: 6,
-            day: 15,
-        }]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&15i32.to_be_bytes()); // 1 + 14
-        expected.push(DataType::Datetime as u8);
-        for v in [2024i16, 6, 15, 0, 0, 0, 0] {
-            expected.extend_from_slice(&v.to_be_bytes());
+        for (value, ty, bytes) in cases {
+            let args = split_args(&write_execute(
+                1,
+                StatementType::Insert,
+                std::slice::from_ref(&value),
+                true,
+                &cas,
+            ));
+            assert_eq!(args.len(), 12, "{value:?}");
+            assert_eq!(args[10], vec![ty as u8], "type of {value:?}");
+            assert_eq!(args[11], bytes, "value of {value:?}");
         }
-        assert_eq!(data, expected);
     }
 
     #[test]
-    fn test_encode_bind_time() {
-        let data = encode_bind_params(&[Value::Time {
-            hour: 14,
-            minute: 30,
-            second: 45,
-        }]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&15i32.to_be_bytes()); // 1 + 14
-        expected.push(DataType::Time as u8);
-        for v in [0i16, 0, 0, 14, 30, 45, 0] {
-            expected.extend_from_slice(&v.to_be_bytes());
-        }
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn test_encode_bind_timestamp() {
-        let data = encode_bind_params(&[Value::Timestamp {
-            year: 2024,
-            month: 6,
-            day: 15,
-            hour: 14,
-            minute: 30,
-            second: 45,
-        }]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&15i32.to_be_bytes()); // 1 + 14
-        expected.push(DataType::Timestamp as u8);
-        for v in [2024i16, 6, 15, 14, 30, 45, 0] {
-            expected.extend_from_slice(&v.to_be_bytes());
-        }
-        assert_eq!(data, expected);
+    fn test_check_bind_params() {
+        let one = [Value::Int(1)];
+        assert!(check_bind_params(0, &[]).is_ok());
+        assert!(check_bind_params(1, &one).is_ok());
+        assert!(check_bind_params(2, &one).is_err());
+        assert!(check_bind_params(0, &one).is_err());
+        assert!(check_bind_params(-1, &[]).is_err());
+        assert!(check_bind_params(1, &[Value::Bytes(vec![1])]).is_ok());
+        let err = check_bind_params(1, &[Value::Bytes(vec![])]).unwrap_err();
+        assert!(err.to_string().contains("empty byte string"), "{err}");
     }
 }

@@ -5,7 +5,7 @@
 ## Native Rust workspace
 
 The workspace contains four crates:
-`cubrid-protocol` (bounded CAS framing/codecs), `cubrid-client` (sync), `cubrid-tokio` (async), `cubrid-pool` (pool). Their manifests inherit `workspace.package.version = 0.1.0`, edition 2021 and **declared MSRV 1.75**. Current CI tests **1.85 and stable**, not the declared minimum; do not claim 1.75 is verified.
+`cubrid-protocol` (bounded CAS framing/codecs), `cubrid-client` (sync), `cubrid-tokio` (async), `cubrid-pool` (pool). Their manifests inherit `workspace.package.version = 0.1.0`, edition 2021 and **declared MSRV 1.85**. CI builds and runs the unit tests (`--lib`) on **1.85 and stable**; `scripts/check_msrv_sync.py` checks the manifest against the CI matrix and the version stated in `README.md`, `CONTRIBUTING.md`, `llms.txt` and `docs/PRD.md`; other documents, including this one and `docs/RELEASE_POLICY.md`, must be updated by hand. Live CUBRID tests run on stable only.
 
 Use rustup with a toolchain supporting Cargo, rustfmt and clippy, then:
 
@@ -24,7 +24,7 @@ The library workspace does not commit a root `Cargo.lock` on inspected main; Car
 
 ## Live CUBRID setup
 
-The repository contains `docker-compose.yml` with default CUBRID 11.2, `CUBRID_DB=testdb` and host port 33000. Integration helpers use **both** `CUBRID_TEST_URL` (clients) and `CUBRID_DSN` (pool). Run only with an isolated disposable broker/database:
+The repository contains `docker-compose.yml` with default CUBRID 11.4 (override with `CUBRID_VERSION=11.2 docker compose up -d` to investigate an older server), `CUBRID_DB=testdb` and host port 33000. Integration helpers use **both** `CUBRID_TEST_URL` (clients) and `CUBRID_DSN` (pool). Run only with an isolated disposable broker/database:
 
 ```sh
 docker compose up -d
@@ -34,7 +34,7 @@ cargo test --workspace -- --ignored
 docker compose down
 ```
 
-The ignored-test selector alone is insufficient evidence; verify a nonzero count of actual SQL-executing tests and capture pass/fail/skip on named CUBRID versions. CI currently provisions 11.0 and 11.2.
+The ignored-test selector alone is insufficient evidence; verify a nonzero count of actual SQL-executing tests and capture pass/fail/skip on named CUBRID versions. Pull-request and main CI run the live suite on CUBRID **11.4** only; the job records the server version and image digest in its summary and fails if no live test ran. CUBRID 11.0 and 11.2 run only when the `CUBRID compatibility` workflow is dispatched manually; run it before any release that makes claims about those versions. Until a run is recorded, 11.0/11.2 are not claimed as tested on the current code.
 
 ## Cargo publication feasibility
 
