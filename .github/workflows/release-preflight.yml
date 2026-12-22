@@ -76,7 +76,8 @@ jobs:
           [[ -n "$id" ]] || { echo "::error::CUBRID service container not found"; exit 1; }
           rel=$(docker exec "$id" bash -lc 'cubrid_rel' | grep -m1 '^CUBRID')
           digest=$(docker image inspect "cubrid/cubrid:${{ matrix.cubrid-version }}" --format '{{index .RepoDigests 0}}')
-          [[ "$rel" == "CUBRID ${{ matrix.cubrid-version }}."* ]] || { echo "::error::Expected CUBRID ${{ matrix.cubrid-version }}, got: $rel"; exit 1; }
+          # 11.4 prints "CUBRID 11.4.5 (...)", 11.2 and 11.0 print "CUBRID 11.2 (...)".
+          [[ "$rel" == "CUBRID ${{ matrix.cubrid-version }}"[.\ ]* ]] || { echo "::error::Expected CUBRID ${{ matrix.cubrid-version }}, got: $rel"; exit 1; }
           printf 'Candidate: %s\nServer: %s\nImage: %s\nRust: %s\n' \
             "$(git rev-parse HEAD)" "$rel" "$digest" "$(rustc --version)" | tee evidence/live.txt
       - name: Live tests
