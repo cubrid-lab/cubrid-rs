@@ -3,14 +3,14 @@
 //! Requires a running CUBRID instance at localhost:33000.
 //! Set `CUBRID_TEST_URL` to override the default DSN.
 //!
-//! Run with: `cargo test --test integration_async`
+//! Run with: `cargo test -p cubrid-tokio --test integration -- --ignored`
 
 use cubrid_protocol::value::Value;
 use cubrid_tokio::Client;
 
 fn test_dsn() -> String {
     std::env::var("CUBRID_TEST_URL")
-        .unwrap_or_else(|_| "cubrid://dba:@localhost:33000/benchdb".to_string())
+        .unwrap_or_else(|_| "cubrid://dba:@localhost:33000/testdb".to_string())
 }
 
 fn test_table(suffix: &str) -> String {
