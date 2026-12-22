@@ -67,6 +67,20 @@ CUBRID_TLS_URL='cubrid://dba:@localhost:33115/testdb?ssl=true&ssl_ca=/tmp/cubrid
   cargo test --workspace --all-features --test tls -- --ignored
 ```
 
+## Test layout
+
+| Suite | Contract | Needs |
+|:---|:---|:---|
+| `cubrid-client/tests/integration.rs` | blocking transport against a server | `CUBRID_TEST_URL` |
+| `cubrid-tokio/tests/integration.rs` | Tokio transport against a server | `CUBRID_TEST_URL` |
+| `cubrid-pool/tests/integration.rs` | lease, reset and capacity behaviour | `CUBRID_DSN` |
+| `*/tests/{deadline,replay,tls}.rs` | the same offline peer against each client | nothing |
+
+The sync and Tokio suites deliberately repeat scenarios: they exercise different
+code. Share only what must be identical for both, namely the offline peers under
+`crates/cubrid-client/tests/support/`. A live test must fail, not skip, when its
+server or variable is missing.
+
 ## Live CUBRID setup
 
 The repository contains `docker-compose.yml` with default CUBRID 11.4 (override with `CUBRID_VERSION=11.2 docker compose up -d` to investigate an older server), `CUBRID_DB=testdb` and host port 33000. Integration helpers use **both** `CUBRID_TEST_URL` (clients) and `CUBRID_DSN` (pool). Run only with an isolated disposable broker/database:

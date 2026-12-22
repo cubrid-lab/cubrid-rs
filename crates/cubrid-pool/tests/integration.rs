@@ -1,16 +1,14 @@
 //! Integration tests for cubrid-pool.
 //!
 //! Requires a running CUBRID instance. Set CUBRID_DSN environment variable.
-//! Example: CUBRID_DSN=cubrid://dba:@localhost:33000/benchdb
+//! Example: CUBRID_DSN=cubrid://dba:@localhost:33000/testdb
 
 use cubrid_pool::{AsyncPool, Error, PoolConfig, SyncPool};
 use cubrid_protocol::value::Value;
 
 fn get_dsn() -> String {
-    std::env::var("CUBRID_DSN").unwrap_or_else(|_| {
-        eprintln!("CUBRID_DSN not set, skipping integration test");
-        std::process::exit(0);
-    })
+    // Exiting here would end the whole test binary successfully with nothing run.
+    std::env::var("CUBRID_DSN").expect("CUBRID_DSN is required for live pool tests")
 }
 
 // ─── Sync Pool Tests ─────────────────────────────────────────────────────────
