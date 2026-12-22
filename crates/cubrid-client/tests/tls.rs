@@ -109,7 +109,8 @@ mod enabled {
         client.commit().expect("commit over TLS");
         client.close().expect("close");
 
-        let plain = url.split("&ssl=").next().unwrap().to_string();
+        // The same target without any option.
+        let plain = url.split('?').next().unwrap().to_string();
         assert!(
             matches!(
                 Client::connect(&plain),
@@ -117,7 +118,7 @@ mod enabled {
             ),
             "an SSL=ON broker rejects plain clients"
         );
-        let public_roots = format!("{}&ssl=true", plain);
+        let public_roots = format!("{plain}?ssl=true");
         assert!(
             matches!(Client::connect(&public_roots), Err(Error::Io(_))),
             "a private CA is not trusted by default"
