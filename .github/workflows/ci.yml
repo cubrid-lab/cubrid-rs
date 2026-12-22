@@ -129,7 +129,7 @@ jobs:
           rel=$(docker exec "$id" bash -lc 'cubrid_rel' | grep -m1 '^CUBRID')
           digest=$(docker image inspect cubrid/cubrid:11.4 --format '{{index .RepoDigests 0}}')
           printf 'Server: %s\nImage: %s\n' "$rel" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
-          [[ "$rel" == "CUBRID 11.4."* ]] || { echo "::error::Expected CUBRID 11.4, got: $rel"; exit 1; }
+          [[ "$rel" == "CUBRID 11.4"[.\ ]* ]] || { echo "::error::Expected CUBRID 11.4, got: $rel"; exit 1; }
       - name: Run integration tests
         env:
           # Test helpers read these vars: client/tokio use CUBRID_TEST_URL,
