@@ -142,6 +142,11 @@ impl Client {
 
     /// Connect using a pre-parsed [`Dsn`].
     pub async fn connect_with_dsn(dsn: &Dsn) -> Result<Self, Error> {
+        // Connect, redirect and open-database share one deadline.
+        conn::bounded(dsn.timeout, Self::handshake(dsn)).await
+    }
+
+    async fn handshake(dsn: &Dsn) -> Result<Self, Error> {
         let mut conn = AsyncConnection::connect(&dsn.host, dsn.port, dsn.timeout).await?;
 
         // Step 1: Broker handshake — send ClientInfoExchange (10 bytes)

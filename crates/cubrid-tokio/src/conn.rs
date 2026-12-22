@@ -18,21 +18,28 @@ pub(crate) struct AsyncConnection {
     stream: TcpStream,
     cas_info: [u8; SIZE_CAS_INFO],
     broken: bool,
+    /// Budget for one request/response exchange; zero means unbounded.
+    timeout: Duration,
+}
+
+/// Run `future` within `timeout`; zero means unbounded.
+pub(crate) async fn bounded<T>(
+    timeout: Duration,
+    future: impl std::future::Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    if timeout.is_zero() {
+        return future.await;
+    }
+    tokio::time::timeout(timeout, future)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "CAS request timed out"))?
 }
 
 impl AsyncConnection {
     /// Connect to host:port with optional timeout.
     pub async fn connect(host: &str, port: u16, timeout: Duration) -> Result<Self, Error> {
         let addr = format!("{host}:{port}");
-        let stream = if timeout.is_zero() {
-            TcpStream::connect(&addr).await?
-        } else {
-            tokio::time::timeout(timeout, TcpStream::connect(&addr))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out")
-                })??
-        };
+        let stream = bounded(timeout, async { Ok(TcpStream::connect(&addr).await?) }).await?;
 
         // Disable Nagle's algorithm for low latency
         stream.set_nodelay(true)?;
@@ -41,6 +48,7 @@ impl AsyncConnection {
             stream,
             cas_info: [0u8; SIZE_CAS_INFO],
             broken: false,
+            timeout,
         })
     }
 
@@ -89,8 +97,12 @@ impl AsyncConnection {
     /// does no I/O and leaves the connection usable. Nothing is replayed.
     pub async fn round_trip(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
         self.broken = true;
-        self.send_framed(data).await?;
-        let response = self.recv_framed().await?;
+        // On expiry the exchange is dropped part-way and `broken` stays set.
+        let response = bounded(self.timeout, async {
+            self.send_framed(data).await?;
+            self.recv_framed().await
+        })
+        .await?;
         self.broken = false;
         Ok(response)
     }
@@ -143,9 +155,13 @@ impl AsyncConnection {
 
     /// Write data and close the connection (best-effort).
     pub async fn write_and_close(mut self, data: &[u8]) -> Result<(), Error> {
-        let _ = self.stream.write_all(data).await;
-        let _ = self.stream.flush().await;
-        let _ = self.stream.shutdown().await;
+        let _ = bounded(self.timeout, async {
+            self.stream.write_all(data).await?;
+            self.stream.flush().await?;
+            self.stream.shutdown().await?;
+            Ok(())
+        })
+        .await;
         Ok(())
     }
 }
