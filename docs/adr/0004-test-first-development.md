@@ -1,6 +1,6 @@
 # ADR 0004: Test-first development for CUBRID behavior
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-22)
 - **Date:** 2026-11-07
 - **Scope:** cubrid-rs design-to-implementation workflow
 - **Prerequisite:** Release governance ADR 0001 and the relevant architecture/contract ADR must be reviewed before implementation work is presented as complete.
@@ -54,8 +54,17 @@ TDD increases upfront test design and may reveal API/extension infeasibility bef
 - [ ] Final-head required CI passes, plus applicable packaging/consumer check; release candidate gates are separate and non-bypassable.
 - [ ] Where a test-first approach does not apply (docs-only, research, design feasibility), the PR states why and records the resulting specification/probe evidence.
 
+## Acceptance record
+
+Accepted by the repository maintainer (@yeongseon) on 2026-12-22, answering a direct
+question to compare each proposed ADR with the current code and then accept it
+(#34). Unchecked criteria are still open obligations, not evidence.
+
+The criteria above are a checklist applied to each behavioural change, so they stay
+unchecked here.
+
 ## References
 
 [Repository correctness invariants](../ENGINEERING_INVARIANTS.md), docs/RUST_NATIVE_DRIVER_DESIGN.md; integration #37, crate policy #30.
 
-This is a **proposed process ADR**, not an assertion that the current code or its CI already follows TDD.
+Acceptance adopts this process; it does not assert that earlier changes followed it.

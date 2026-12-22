@@ -1,6 +1,6 @@
 # Development setup — Rust CUBRID driver workspace
 
-> **Status:** Based on workspace `Cargo.toml`, crate manifests, Makefile and CI. This file does **not** certify that any command has been executed successfully. [ADR 0005](adr/0005-development-setup.md) is Proposed.
+> **Status:** Based on workspace `Cargo.toml`, crate manifests, Makefile and CI. This file does **not** certify that any command has been executed successfully. [ADR 0005](adr/0005-development-setup.md) is Accepted.
 
 ## Native Rust workspace
 

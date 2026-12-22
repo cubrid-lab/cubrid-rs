@@ -1,6 +1,6 @@
 # ADR 0005: Reproducible, language-native development setup
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-22)
 - **Date:** 2026-11-07
 - **Scope:** Rust Cargo workspace developer setup, quality tooling and environment contracts
 - **Prerequisites:** Release governance ADR 0001 and TDD ADR 0004; architecture ADR 0003 remains proposed until reviewed.
@@ -11,7 +11,7 @@ A correct CUBRID design and test-first workflow can still fail when contributors
 
 ## Decision
 
-Use Cargo/Rustfmt/Clippy from a toolchain compatible with the workspace's declared Rust 1.85 MSRV (CI builds and runs unit tests on 1.85 and stable; `scripts/check_msrv_sync.py` guards the declaration against drift). Keep four crates and workspace dependencies in native Cargo structure; use `cargo fmt --all -- --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace --lib` for offline setup. CUBRID 11.2/11.0 ignored live tests are separate and must execute real SQL. Package dry-run and registry dependency graph are required before 1.0, not automatically changed by this setup ADR.
+Use Cargo/Rustfmt/Clippy from a toolchain compatible with the workspace's declared Rust 1.85 MSRV (CI builds and runs unit tests on 1.85 and stable; `scripts/check_msrv_sync.py` guards the declaration against drift). Keep four crates and workspace dependencies in native Cargo structure; use `cargo fmt --all -- --check`, `cargo clippy --workspace -- -D warnings` and `cargo test --workspace` for offline setup. Live `--ignored` tests are separate and must execute real SQL; `scripts/package_check.sh` checks the packaged crates.
 
 - Maintain a **single repository-local onboarding guide** [DEVELOPMENT_SETUP.md](../DEVELOPMENT_SETUP.md) that names the actual install/build/offline/live-CUBRID/publish-consumer steps, without requiring other-language package tools.
 - Use the repo's checked-in lockfile or module manifest and keep dependency update/publishing workflows separately reviewed. Do not blindly regenerate a lockfile or raise a published runtime floor to fix a development-tool problem.
@@ -30,19 +30,25 @@ Use Cargo/Rustfmt/Clippy from a toolchain compatible with the workspace's declar
 
 The setup guide makes current blockers visible rather than working around them. Some integration commands must remain explicitly blocked until a real CUBRID harness, correct package dependencies and required driver interfaces are validated. Tool-version upgrades may need independent consumer compatibility reviews.
 
-## Blocking questions before setup approval
-
-Confirm MSRV build for all feature sets; decide shared versus per-crate release version, `path` dependencies missing version constraints and Cargo.lock library workflow. Do not mark package publishable merely because `cargo build --workspace` passes.
-
 ## Verification / acceptance criteria
 
-- [ ] A clean checkout installs/builds using the declared manifest/toolchain and reproducible documented commands, with actual observed results.
+- [x] A clean checkout installs/builds using the declared manifest/toolchain and reproducible documented commands, with actual observed results. — *CI builds from a clean checkout on Rust stable and 1.85*
 - [ ] A read-only check can identify baseline tools, missing files and unsupported operations without modifying tracked source.
-- [ ] The setup guide has no phantom scripts, Docker Compose file or declared test coverage.
-- [ ] Language-specific compiler/runtime and package/module path requirements are coherent with existing consumers; divergent development vs consumer versions are explicit.
-- [ ] Real CUBRID integration is separately executable and cannot be marked passed when missing/zero/skipped.
-- [ ] Final release candidate CI and external consumer/registry verification remain mandatory according to ADR 0001.
-- [ ] Maintainer approves the decision and its outstanding blockers. Documentation alone does not mean setup validation passed.
+- [x] The setup guide has no phantom scripts, Docker Compose file or declared test coverage. — *commands and scripts in the setup guide exist and run in CI*
+- [x] Language-specific compiler/runtime and package/module path requirements are coherent with existing consumers; divergent development vs consumer versions are explicit. — *MSRV and package consumption are checked by CI*
+- [x] Real CUBRID integration is separately executable and cannot be marked passed when missing/zero/skipped. — *live suites are `--ignored` runs that fail without a server*
+- [x] Final release candidate CI and external consumer/registry verification remain mandatory according to ADR 0001. — *release preflight (#37)*
+- [x] Maintainer approves the decision and its outstanding blockers. Documentation alone does not mean setup validation passed. — *approval recorded below*
+
+## Acceptance record
+
+Accepted by the repository maintainer (@yeongseon) on 2026-12-22, answering a direct
+question to compare each proposed ADR with the current code and then accept it
+(#34). Unchecked criteria are still open obligations, not evidence.
+
+Decided: `Cargo.lock` stays untracked for this library workspace; crates share one
+version; internal dependencies are versioned (#90). Open: `make doctor` reports tool
+versions only, not missing files or unsupported operations.
 
 ## References
 

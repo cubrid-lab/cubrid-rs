@@ -1,6 +1,6 @@
 # Idiomatic Rust driver architecture for CUBRID
 
-**Status:** Proposed design, 2026-11-07. This is not a verified feature or 1.0 readiness statement. Parent: [#34](https://github.com/cubrid-lab/cubrid-rs/issues/34).
+**Status:** Accepted 2026-12-22 with [ADR 0003](adr/0003-native-architecture-boundaries.md). "Current contracts" describes the code; "Design constraints" includes targets not yet built. Not a 1.0 readiness statement. Parent: [#34](https://github.com/cubrid-lab/cubrid-rs/issues/34).
 
 ## Principles
 
@@ -10,21 +10,18 @@
 
 ## Workspace boundary
 
-```text
-Application / sea-orm-cubrid (external ORM integration)
-       |
-+----------------+-------------------------+
-| cubrid-client  | cubrid-tokio            |  sync / async transport API
-+----------------+-------------------------+
-                |              |
-                +---- cubrid-protocol ------+    pure codec/state-independent framing
-                |
-          cubrid-pool uses async client         pool leases, capacity and lifecycle
-                |
-       Broker -> CAS -> CUBRID
+```mermaid
+flowchart LR
+    pool[cubrid-pool] --> client[cubrid-client]
+    pool --> tokio[cubrid-tokio]
+    tokio --> client
+    client --> protocol[cubrid-protocol]
+    tokio --> protocol
 ```
 
-Existing crates (from `Cargo.toml` and `docs/ARCHITECTURE.md`): `cubrid-protocol`, `cubrid-client`, `cubrid-tokio`, `cubrid-pool`. The diagram is target responsibility, not a claim that all dependencies and I/O lifetimes already satisfy it.
+`cubrid-tokio` depends on `cubrid-client` for DSN parsing and TLS trust rules.
+`cubrid-pool` offers `SyncPool` over the blocking client and `AsyncPool` over the
+Tokio client.
 
 | Crate | Owns | Must not own |
 | --- | --- | --- |
@@ -34,38 +31,68 @@ Existing crates (from `Cargo.toml` and `docs/ARCHITECTURE.md`): `cubrid-protocol
 | `cubrid-pool` | Pool limits, lease ownership, idle validation, fair waiting and shutdown | Implicitly sharing a physical connection between active transactions |
 | `sea-orm-cubrid` (other repo) | SeaORM/SeaQuery semantics, schema mappings, query and result adapter | CAS protocol or transport |
 
-## Rust-specific design constraints
+## Current contracts
 
-### Ownership, borrowing and connection lifetimes
-- Define whether `Row` is owned or borrows buffers; either case must not allow access to freed or overwritten buffers.
-- Tie `Statement`, streaming cursor and `Transaction` to a valid physical connection; a handle from an old CAS session is never used on a replacement session.
-- Declare which public types are `Send` and `Sync`; do not force those bounds on non-shareable connection and transaction handles.
-- A pool lease may hold an in-flight cursor/transaction; it must not return a connection to another borrower until cleanup and session state validation finish.
+### Ownership and thread safety
 
-### Async/cancellation and error model
-- A cancelled future may have already sent SQL. Do not retry it implicitly or leave an orphaned framed response for the next request.
-- Define timeouts on connect, broker handshake, read/write, command execution and pool acquisition separately.
-- Preserve CUBRID server codes, transport source errors and retry classification with idiomatic typed `Result<T, Error>` and `thiserror`. Avoid panics for malformed network input.
-- Guard packet size, nesting and allocations; property tests/fuzzing must reject malformed/truncated frames safely.
-- Verify temporal and decimal conversions preserve meaning, including NULL, BIGINT, native collections, nested collections, BLOB/CLOB and unsupported types.
+| Type | Owns | Bounds (tested in `cubrid-pool/tests/auto_traits.rs`) |
+|:---|:---|:---|
+| `Client` (both) | one CAS session and its socket; every operation takes `&mut self` | `Send + Sync` |
+| `Statement` (both) | a server handle and the id of the session that prepared it; refuses any other client | `Send + Sync` |
+| `QueryResult` | owned rows; borrows no buffer | |
+| pools | idle sessions and the capacity count | `Send + Sync` |
+| pooled lease | exclusive use of one session until dropped | `Send` |
 
-### Configuration and deployment
-- The Rust minimum supported version (MSRV), Cargo features, optional Tokio integration, dependency resolver and per-crate versioning need explicit support evidence.
-- Keep protocol crate useful without selecting an async runtime. Follow `#![deny(unsafe_code)]` per repo rules.
-- Verify the pool connects through a true async client or uses blocking I/O safely; do not guess from a name or diagram.
+### Session state
 
-## Protocol and live test plan
+| Event | Session afterwards |
+|:---|:---|
+| server error reply | usable |
+| parameter rejected before sending | usable, nothing sent |
+| timeout, dropped Tokio future mid-request, I/O or framing error | retired: `is_closed()`, then `ConnectionClosed`; nothing replayed |
+| COMMIT or ROLLBACK whose reply is lost | retired; **outcome unknown** to the caller |
+| auto-commit off and a statement sent | `in_transaction()` until COMMIT or ROLLBACK completes |
 
-1. Pure codec tests with length/type checks and seeded malformed-wire property/fuzz tests.
-2. Sync and async contract parity tests over the same SQL cases; independence of implementation does not require byte-for-byte equality in public APIs.
-3. Real CUBRID version matrix with exact successful/failed/skipped cases and independently supported JDBC semantic comparisons (rows, errors, commit/rollback, reconnect).
-4. Tokio load, pool saturation, cancellation, CAS reset, statement/cursor lifetime, transaction rollback and partial-result tests.
-5. Benchmark only after correctness; do not promise performance parity to another language or database based on mock tests.
+### Pool return
+
+A lease restores the auto-commit mode it was lent with. `SyncPool` rolls back an
+open transaction and discards the session if that fails. `AsyncPool` cannot await
+in `drop`, so it discards a session that may hold a transaction. Retired sessions
+are discarded. A closed pool lends nothing.
+
+### Errors and limits
+
+Typed errors per crate; server codes are preserved; no automatic retry. Reply
+frames and element counts are bounded before allocation. One DSN `timeout` bounds
+connect plus handshake, and each request/response exchange.
+
+## Design constraints
+
+- Verify CUBRID behaviour with live tests; other drivers do not dictate Rust APIs.
+- `#![deny(unsafe_code)]`, no FFI; `cubrid-protocol` needs no async runtime.
+- A handle from an old CAS session is never used on another.
+- Temporal and decimal conversion must preserve meaning.
+
+## Audit against the design (2026-12-22)
+
+| Gap | Issue | Priority |
+|:---|:---|:---|
+| `SyncPool` could lend after close | #95 (fixed) | medium |
+| No pool acquisition timeout or fair waiting | #96 | medium |
+| Idle sessions are not validated | #97 | medium |
+| No transaction guard; statement drop leaves the server handle | #98 | medium |
+| LOB, collection and OID values are undecoded | #99 | low |
+| No JDBC semantic comparison | #100 | low |
+
+## Test strategy
+
+Codec unit tests and deterministic mutation tests; offline CAS peers shared by the
+sync and Tokio clients (deadlines, replay, TLS); Tokio cancellation and pool
+tests; live suites on 11.4 in CI and on 11.4, 11.2 and 11.0 in the release
+preflight. JDBC comparison is optional and not yet built (#100).
 
 ## Release compatibility
 
-Cargo's `0.x` compatibility and versioning requirements govern this workspace. Each crate needs its own public API audit even when using a workspace-wide version. A future `cubrid-rs` v1 family and `sea-orm-cubrid` v1 adapter may coordinate **verified major generations**, but they need not share minor/patch versions. Do not create artificial version bumps or declare unsupported dependencies as compatible.
-
-Related: [crate versioning #30](https://github.com/cubrid-lab/cubrid-rs/issues/30), [MSRV CI #33](https://github.com/cubrid-lab/cubrid-rs/issues/33), [SeaORM adapter](https://github.com/cubrid-lab/sea-orm-cubrid).
-
-**No release, implementation change, public API removal, or cargo feature change occurs in this design proposal.**
+Cargo `0.x` rules govern the workspace ([release policy](RELEASE_POLICY.md)). Each
+crate's public API is audited separately even with a shared version. No 1.0,
+MSRV increase or feature removal follows from this design.

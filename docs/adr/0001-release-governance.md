@@ -1,9 +1,9 @@
 # ADR 0001: Release governance and compatibility contract
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-22)
 - **Date:** 2026-11-07
 - **Decision scope:** cubrid-rs release and supported-consumer contract
-- **Owner:** Repository maintainers (approval not yet recorded)
+- **Owner:** Repository maintainers
 
 ## Context
 
@@ -29,15 +29,24 @@ Maintainers must explicitly review the supported matrix and any runtime/API remo
 
 ## Verification / acceptance criteria
 
-- [ ] Maintainer reviews and accepts this ADR, links the approval and records acceptance date.
-- [ ] Published README/release guide and dependency version declarations agree with the reviewed compatibility contract.
-- [ ] A candidate-specific CI check identifies supported CUBRID server versions, tests run/passed/failed/skipped, runtime and driver/ORM versions, and actual artifact.
-- [ ] Required release checks reject failed, missing, zero-case or skipped live tests, with scoped exceptions documented as unsupported/unverified—not counted as passes.
+- [x] Maintainer reviews and accepts this ADR, links the approval and records acceptance date. — *approval recorded below*
+- [x] Published README/release guide and dependency version declarations agree with the reviewed compatibility contract. — *README, release policy and versioned internal dependencies (#90, #94)*
+- [x] A candidate-specific CI check identifies supported CUBRID server versions, tests run/passed/failed/skipped, runtime and driver/ORM versions, and actual artifact. — *`Release preflight` records server, image, counts, Rust and crate hashes (#37)*
+- [x] Required release checks reject failed, missing, zero-case or skipped live tests, with scoped exceptions documented as unsupported/unverified—not counted as passes. — *the preflight fails on zero, failed or ignored tests*
 - [ ] User-visible breaking changes have accurate migration notes; correct author attribution in curated release notes comes from verified merged contributions.
-- [ ] Existing immutable tags and published versions remain untouched by adopting this ADR.
+- [x] Existing immutable tags and published versions remain untouched by adopting this ADR. — *no tag or published version was touched*
+
+## Acceptance record
+
+Accepted by the repository maintainer (@yeongseon) on 2026-12-22, answering a direct
+question to compare each proposed ADR with the current code and then accept it
+(#34). Unchecked criteria are still open obligations, not evidence.
+
+Open: migration notes and credits are reviewed per release. The workspace keeps one
+shared 0.x version until a release decides otherwise.
 
 ## References
 
 [release policy](../RELEASE_POLICY.md), [Cargo version policy #30](https://github.com/cubrid-lab/cubrid-rs/issues/30), [real DB release checks #37](https://github.com/cubrid-lab/cubrid-rs/issues/37)
 
-**This ADR does not update version numbers, create a release, authorize publishing, or claim any database test has passed.** Its status remains **Proposed** until explicit maintainer approval.
+**Accepting this ADR updates no version number, creates no release and authorizes no publication.**

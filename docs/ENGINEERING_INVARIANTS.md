@@ -1,6 +1,6 @@
 # Engineering invariants for cubrid-rs
 
-> **Status:** Proposed repository-specific engineering checklist, not evidence that existing tests pass.
+> **Status:** Accepted checklist ([ADR 0002](adr/0002-database-correctness-evidence.md)); it is not by itself evidence that a test passes.
 
 cubrid-rs owns the Rust CAS protocol, sync/async clients, and pooling crates. Correctness requirements follow Cargo workspace crates, Rust ownership and lifetimes, Tokio cancellation, MSRV, crate packaging, and real CUBRID tests. Use this repository's implementation, public API, relevant live-CUBRID evidence and official CUBRID/JDBC results as appropriate; never assume that another language's driver or ORM test result establishes behavior here.
 

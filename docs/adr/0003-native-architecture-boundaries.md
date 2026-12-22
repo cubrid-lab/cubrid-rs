@@ -1,6 +1,6 @@
 # ADR 0003: Native CUBRID architecture boundaries
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-22)
 - **Date:** 2026-11-07
 - **Prerequisite:** Approval and merge of this repository's release policy ADR in its earlier release-policy PR
 - **Decision scope:** Rust workspace protocol, blocking/async and pool ownership
@@ -27,13 +27,22 @@ The typed ownership model may constrain streaming or concurrent operation APIs a
 
 Property/fuzz malformed frames; real CUBRID sync/Tokio/pool integration including CAS reconnect, cancellation, transactional rollback, lease cleanup and stale handles; verify MSRV and external Cargo consumer dependencies for every crate.
 
-- [ ] Approve release/compatibility policy ADR 0001 **before** accepting this architecture ADR.
-- [ ] The feasibility evidence and exact supported versions are recorded; unknown or unsupported behavior is not reported as implemented.
-- [ ] Separate implementation issues, regression tests and release documentation agree with this decision.
-- [ ] A maintainer reviews the decision and records acceptance explicitly; draft status alone never authorizes 1.0.
+- [x] Approve release/compatibility policy ADR 0001 **before** accepting this architecture ADR. — *0001 accepted in the same change, listed first*
+- [x] The feasibility evidence and exact supported versions are recorded; unknown or unsupported behavior is not reported as implemented. — *docs/ROADMAP.md names verified versions and unimplemented features*
+- [x] Separate implementation issues, regression tests and release documentation agree with this decision. — *gaps are tracked in #96-#100*
+- [x] A maintainer reviews the decision and records acceptance explicitly; draft status alone never authorizes 1.0. — *approval recorded below*
+
+## Acceptance record
+
+Accepted by the repository maintainer (@yeongseon) on 2026-12-22, answering a direct
+question to compare each proposed ADR with the current code and then accept it
+(#34). Unchecked criteria are still open obligations, not evidence.
+
+Open: transaction and statement handle types (#98), pool waiting and idle validation
+(#96, #97), typed LOB and collection values (#99).
 
 ## References
 
 [Rust driver design](../RUST_NATIVE_DRIVER_DESIGN.md), [Rust design #34](https://github.com/cubrid-lab/cubrid-rs/issues/34), [live verification #37](https://github.com/cubrid-lab/cubrid-rs/issues/37), [release policy PR #36](https://github.com/cubrid-lab/cubrid-rs/pull/36)
 
-**This ADR is an architecture proposal, not a runtime implementation, migration completion, CI pass or approved release.**
+**This ADR is a decision, not a claim of completion or an approved release.**
