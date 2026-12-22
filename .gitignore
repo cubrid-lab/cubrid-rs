@@ -9,3 +9,4 @@ Cargo.lock
 coverage/
 *.profraw
 lcov.info
+__pycache__/
