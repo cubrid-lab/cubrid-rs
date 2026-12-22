@@ -8,11 +8,11 @@ ADRs preserve **why** a consequential technical or release decision was made, th
 | --- | --- | --- |
 | [0001](0001-release-governance.md) | Release, SemVer and compatibility governance | Proposed (pending review of release policy) |
 | [0002](0002-database-correctness-evidence.md) | CUBRID correctness and failure-evidence requirements | Proposed |
-| [0003 — draft PR #35](https://github.com/cubrid-lab/cubrid-rs/pull/35) | Native CUBRID architecture boundaries | Proposed in separate Draft PR; not yet accepted |
+| [0003](0003-native-architecture-boundaries.md) | Native CUBRID architecture boundaries | Proposed; PR #35 merged, decision not yet accepted |
 | [0004](0004-test-first-development.md) | TDD: design contract, Red–Green–Refactor and live-CUBRID verification | Proposed |
 | [0005](0005-development-setup.md) | Reproducible language-native developer setup and verification | Proposed |
 
-The CUBRID-native architecture ADR 0003 is already **Proposed** in [architecture Draft PR #35](https://github.com/cubrid-lab/cubrid-rs/pull/35); it must not be accepted until the release-policy PR is reviewed and merged. When the architecture ADR is accepted and merged, replace the index's draft-PR link with the local ADR file link. A draft is not an approved decision.
+The CUBRID-native architecture ADR 0003 is present on main after [PR #35](https://github.com/cubrid-lab/cubrid-rs/pull/35) merged. [Release policy PR #36](https://github.com/cubrid-lab/cubrid-rs/pull/36) also merged. Both decisions remain Proposed; explicit approval of the release policy must precede acceptance of the architecture. A merged proposal is not an approved decision.
 
 ## ADR lifecycle
 
@@ -25,4 +25,4 @@ Start from the [ADR template](TEMPLATE.md). Create a monotonically numbered `NNN
 
 Release policy must be reviewed **before** progressing the separate architecture proposal to acceptance. Code-level regressions remain tracked in the existing issue backlog, and real CUBRID tests remain mandatory where the release makes database-behavior claims.
 
-Related current PR: [#36](https://github.com/cubrid-lab/cubrid-rs/pull/36).
+Related merged PR: [#36](https://github.com/cubrid-lab/cubrid-rs/pull/36).
