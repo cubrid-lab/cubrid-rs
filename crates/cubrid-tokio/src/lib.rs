@@ -437,7 +437,10 @@ impl Client {
     }
 
     async fn close_query_handle(&mut self, handle: i32) {
-        if let Some(conn) = self.conn.as_mut() {
+        // A retired session must not carry cleanup either: the exchange could
+        // consume the delayed reply of the interrupted request and make the
+        // session look healthy again.
+        if let Ok(conn) = self.conn_mut() {
             let cas_info = conn.cas_info();
             let req = request::write_close_req_handle(handle, &cas_info);
             if let Ok(resp) = conn.round_trip(&req).await {
@@ -950,6 +953,19 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(50), client.commit()).await;
         assert!(outcome.is_err());
         assert_retired(client, peer).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_is_not_sent_on_a_retired_session() {
+        let (mut client, peer) = cancel_peer(|sock| async move { sock }).await;
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(50), client.commit()).await;
+        assert!(outcome.is_err());
+
+        client.close_query_handle(1).await;
+
+        assert!(client.conn.is_none(), "the retired session must be dropped");
+        assert_eq!(peer.await.unwrap(), 0, "no cleanup request may be sent");
     }
 
     #[tokio::test]
