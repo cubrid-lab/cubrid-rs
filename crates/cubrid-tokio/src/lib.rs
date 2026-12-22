@@ -370,13 +370,22 @@ impl Client {
     }
 
     /// Check if the connection is closed.
+    ///
+    /// A connection whose response read failed is closed too: the stream is at an
+    /// unknown position, so it is dropped rather than reused.
     pub fn is_closed(&self) -> bool {
-        self.conn.is_none()
+        match &self.conn {
+            Some(conn) => conn.is_broken(),
+            None => true,
+        }
     }
 
     // ─── Internal helpers ──────────────────────────────────────────────
 
     fn conn_mut(&mut self) -> Result<&mut AsyncConnection, Error> {
+        if self.conn.as_ref().is_some_and(AsyncConnection::is_broken) {
+            self.conn = None;
+        }
         self.conn.as_mut().ok_or(Error::ConnectionClosed)
     }
 
@@ -970,5 +979,41 @@ mod tests {
         assert_eq!(stmt.bind_count(), 3);
         assert_eq!(stmt.statement_type(), StatementType::Select);
         assert!(stmt.columns().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_framing_error_closes_the_client_and_nothing_is_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.write_all(&u32::MAX.to_be_bytes()).await;
+            let mut rest = Vec::new();
+            let _ = sock.read_to_end(&mut rest).await;
+            rest.len()
+        });
+        let mut conn =
+            AsyncConnection::connect("127.0.0.1", port, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        assert!(conn.recv_framed().await.is_err());
+        let mut client = Client {
+            conn: Some(conn),
+            auto_commit: true,
+            proto_version: 0,
+        };
+
+        assert!(client.is_closed());
+        assert!(matches!(
+            client.query("SELECT 1", &[]).await,
+            Err(Error::ConnectionClosed)
+        ));
+        assert!(
+            client.conn.is_none(),
+            "the broken connection must be dropped"
+        );
+        assert_eq!(server.await.unwrap(), 0, "no SQL may reach the server");
     }
 }

@@ -371,13 +371,22 @@ impl Client {
     }
 
     /// Check if the connection is closed.
+    ///
+    /// A connection whose response read failed is closed too: the stream is at an
+    /// unknown position, so it is dropped rather than reused.
     pub fn is_closed(&self) -> bool {
-        self.conn.is_none()
+        match &self.conn {
+            Some(conn) => conn.is_broken(),
+            None => true,
+        }
     }
 
     // ─── Internal helpers ──────────────────────────────────────────────
 
     fn conn_mut(&mut self) -> Result<&mut Connection, Error> {
+        if self.conn.as_ref().is_some_and(Connection::is_broken) {
+            self.conn = None;
+        }
         self.conn.as_mut().ok_or(Error::ConnectionClosed)
     }
 
@@ -1023,5 +1032,41 @@ mod tests {
         assert_eq!(stmt.bind_count(), 3);
         assert_eq!(stmt.statement_type(), StatementType::Select);
         assert!(stmt.columns().is_empty());
+    }
+
+    #[test]
+    fn a_framing_error_closes_the_client_and_nothing_is_retried() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.write_all(&u32::MAX.to_be_bytes());
+            // Count every byte the client sends after the bad frame.
+            let mut rest = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut sock, &mut rest);
+            rest.len()
+        });
+        let mut conn =
+            Connection::connect_to("127.0.0.1", port, std::time::Duration::from_secs(5)).unwrap();
+        assert!(conn.recv_framed().is_err());
+        let mut client = Client {
+            conn: Some(conn),
+            auto_commit: true,
+            proto_version: 0,
+        };
+
+        assert!(client.is_closed());
+        assert!(matches!(
+            client.query("SELECT 1", &[]),
+            Err(Error::ConnectionClosed)
+        ));
+        assert!(
+            client.conn.is_none(),
+            "the broken connection must be dropped"
+        );
+        assert_eq!(server.join().unwrap(), 0, "no SQL may reach the server");
     }
 }
