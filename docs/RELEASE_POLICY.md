@@ -1,6 +1,6 @@
-# Release and compatibility policy (proposed)
+# Release and compatibility policy
 
-> **Decision stage:** Draft policy for review, 2026-11-07. This document is a release contract proposal; no version, tag, dependency or publication workflow changes are made by this PR. Architecture/implementation follow only after approval and merge.
+> Accepted 2026-12-22 with [ADR 0001](adr/0001-release-governance.md). Accepting it publishes nothing.
 
 ## Rust CAS workspace correctness and verification
 
