@@ -20,8 +20,6 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Test the classifier
-        run: python3 -m unittest discover -s scripts -p test_ci_scope.py -v
       - id: scope
         name: Classify changed paths
         shell: bash
@@ -34,8 +32,8 @@ jobs:
             # Run the classifier as it exists on the base branch, so a pull
             # request cannot change the rule that judges its own diff. If the
             # base has no classifier yet, or it fails, run full validation.
-            if git show HEAD^1:scripts/ci_scope.py > "$RUNNER_TEMP/ci_scope.py" 2>/dev/null &&
-               result=$(python3 "$RUNNER_TEMP/ci_scope.py" HEAD^1 HEAD); then
+            if git --no-replace-objects show HEAD^1:scripts/ci_scope.py > "$RUNNER_TEMP/ci_scope.py" 2>/dev/null &&
+               result=$(GIT_NO_REPLACE_OBJECTS=1 python3 "$RUNNER_TEMP/ci_scope.py" HEAD^1 HEAD); then
               docs_only=${result#docs_only=}
             fi
           else
@@ -44,6 +42,10 @@ jobs:
           [[ "$docs_only" == true ]] || docs_only=false
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "Validation scope: docs_only=$docs_only" >> "$GITHUB_STEP_SUMMARY"
+      # PR-controlled code runs only after the scope is recorded, so it cannot
+      # influence the classification (for example through refs/replace).
+      - name: Test the classifier
+        run: python3 -m unittest discover -s scripts -p test_ci_scope.py -v
 
   docs-check:
     name: Documentation whitespace
