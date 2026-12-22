@@ -1223,6 +1223,7 @@ async fn test_async_two_session_transaction_visibility() {
     let table = format!("test_async_vis_{}_{nanos}", std::process::id());
 
     let mut owner = Client::connect(&test_dsn()).await.expect("connect owner");
+    owner.set_auto_commit(true);
     owner
         .execute(&format!("CREATE TABLE {table} (id INT PRIMARY KEY)"), &[])
         .await
@@ -1237,6 +1238,8 @@ async fn test_async_two_session_transaction_visibility() {
         let mut a = Client::connect(&test_dsn()).await.expect("connect A");
         let mut b = Client::connect(&test_dsn()).await.expect("connect B");
 
+        // Do not inherit the mode from the DSN: B must read in auto-commit.
+        b.set_auto_commit(true);
         a.set_auto_commit(false);
         a.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
             .await
@@ -1284,9 +1287,10 @@ async fn test_async_two_session_transaction_visibility() {
     let outcome = body.await;
 
     // Clean up run-owned objects whether or not the assertions held.
-    let _ = owner.execute(&format!("DROP TABLE {table}"), &[]).await;
+    let cleanup = owner.execute(&format!("DROP TABLE {table}"), &[]).await;
     let _ = owner.close().await;
     if let Err(err) = outcome {
         std::panic::resume_unwind(err.into_panic());
     }
+    cleanup.expect("drop run-owned table");
 }

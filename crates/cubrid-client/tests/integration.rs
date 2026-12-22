@@ -1167,6 +1167,10 @@ fn test_two_session_transaction_visibility() {
     // read by B is a fresh transaction. They are two physical CAS sessions.
     let mut a = Client::connect(&test_dsn()).expect("connect A");
     let mut b = Client::connect(&test_dsn()).expect("connect B");
+    // Do not inherit the mode from the DSN: B must read in auto-commit, and the
+    // setup DDL must be committed before B looks at it.
+    a.set_auto_commit(true);
+    b.set_auto_commit(true);
     a.execute(&format!("CREATE TABLE {table} (id INT PRIMARY KEY)"), &[])
         .expect("create (table must not pre-exist)");
 
@@ -1210,10 +1214,11 @@ fn test_two_session_transaction_visibility() {
 
     // Clean up run-owned objects whether or not the assertions held.
     a.set_auto_commit(true);
-    let _ = a.execute(&format!("DROP TABLE {table}"), &[]);
+    let cleanup = a.execute(&format!("DROP TABLE {table}"), &[]);
     let _ = a.close();
     let _ = b.close();
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+    cleanup.expect("drop run-owned table");
 }
