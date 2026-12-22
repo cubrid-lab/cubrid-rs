@@ -998,6 +998,7 @@ fn test_prepared_statement_query_error() {
 
     // Also test Statement::query() returns error
     let mut stmt2 = client.prepare("SELECT 1").expect("prepare 2");
+    #[allow(deprecated)]
     let result2 = stmt2.query(&[]);
     assert!(result2.is_err(), "Statement::query should return error");
     stmt2.close(&mut client).expect("close stmt2");
@@ -1135,4 +1136,334 @@ fn test_last_insert_id_no_insert() {
     assert!(id.is_empty() || id == "0", "expected empty or 0, got: {id}");
 
     client.close().expect("close");
+}
+
+// ─── Prepared statement ownership ────────────────────────────────────────────
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_statement_is_bound_to_its_own_session() {
+    let mut a = Client::connect(&test_dsn()).expect("connect A");
+    let mut b = Client::connect(&test_dsn()).expect("connect B");
+
+    let mut stmt = a.prepare("SELECT 1 + 1").expect("prepare on A");
+
+    // Another session must be refused, never sent a handle it does not own.
+    assert!(stmt.query_with(&mut b, &[]).is_err());
+    assert!(stmt.execute(&mut b, &[]).is_err());
+    assert!(stmt.close(&mut b).is_err());
+    assert!(
+        !b.is_closed(),
+        "refusing a foreign statement must not harm B"
+    );
+    assert_eq!(b.query("SELECT 2", &[]).expect("B still works").len(), 1);
+
+    // The owner can still use it repeatedly, then close it once.
+    for _ in 0..3 {
+        let rows = stmt.query_with(&mut a, &[]).expect("owner query");
+        assert_eq!(rows.len(), 1);
+    }
+    stmt.close(&mut a).expect("owner close");
+    stmt.close(&mut a).expect("close is idempotent");
+    assert!(
+        stmt.query_with(&mut a, &[]).is_err(),
+        "closed statement must not run"
+    );
+}
+
+// ─── Typed parameter binding ─────────────────────────────────────────────────
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_bound_parameters_round_trip() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let table = format!("test_rs_bind_{}_{nanos}", std::process::id());
+    let mut client = Client::connect(&test_dsn()).expect("connect");
+    client
+        .execute(
+            &format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, s VARCHAR(200), b BIT VARYING(64), \
+                 n NUMERIC(10,2), d DATE, tm TIME, ts TIMESTAMP, dt DATETIME, big BIGINT, \
+                 f DOUBLE, nul VARCHAR(10))"
+            ),
+            &[],
+        )
+        .expect("create");
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Text that would alter the statement if it were spliced into the SQL.
+        let hostile = "O'Brien \\ \"q\" '); DROP TABLE x; -- ? \u{20ac}\u{1f980}";
+        let bytes = vec![0u8, 1, 0x27, 0xff, 0x5c];
+        client
+            .execute(
+                &format!("INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+                &[
+                    Value::Int(1),
+                    Value::from(hostile),
+                    Value::Bytes(bytes.clone()),
+                    Value::from("12345.67"),
+                    Value::Date {
+                        year: 2024,
+                        month: 2,
+                        day: 29,
+                    },
+                    Value::Time {
+                        hour: 23,
+                        minute: 59,
+                        second: 58,
+                    },
+                    Value::Timestamp {
+                        year: 2024,
+                        month: 2,
+                        day: 29,
+                        hour: 1,
+                        minute: 2,
+                        second: 3,
+                    },
+                    Value::Datetime {
+                        year: 2024,
+                        month: 2,
+                        day: 29,
+                        hour: 1,
+                        minute: 2,
+                        second: 3,
+                        ms: 456,
+                    },
+                    Value::Long(i64::MAX),
+                    Value::Double(-2.5),
+                    Value::Null,
+                ],
+            )
+            .expect("bound insert");
+
+        let rows = client
+            .query(
+                &format!("SELECT * FROM {table} WHERE id = ?"),
+                &[Value::Int(1)],
+            )
+            .expect("bound select");
+        assert_eq!(rows.len(), 1);
+        let row = &rows.rows[0];
+        println!("ROW {row:?}");
+        assert_eq!(row[1], Value::from(hostile));
+        assert_eq!(row[2], Value::Bytes(bytes));
+        assert_eq!(
+            row[4],
+            Value::Date {
+                year: 2024,
+                month: 2,
+                day: 29
+            }
+        );
+        assert_eq!(
+            row[5],
+            Value::Time {
+                hour: 23,
+                minute: 59,
+                second: 58
+            }
+        );
+        assert_eq!(
+            row[6],
+            Value::Timestamp {
+                year: 2024,
+                month: 2,
+                day: 29,
+                hour: 1,
+                minute: 2,
+                second: 3
+            }
+        );
+        assert_eq!(
+            row[7],
+            Value::Datetime {
+                year: 2024,
+                month: 2,
+                day: 29,
+                hour: 1,
+                minute: 2,
+                second: 3,
+                ms: 456
+            }
+        );
+        assert_eq!(row[8], Value::Long(i64::MAX));
+        assert_eq!(row[9], Value::Double(-2.5));
+        assert_eq!(row[10], Value::Null);
+
+        // NULL in a predicate position and a hostile value as a search key.
+        let none = client
+            .query(
+                &format!("SELECT id FROM {table} WHERE s = ?"),
+                &[Value::from("x' OR '1'='1")],
+            )
+            .expect("hostile predicate");
+        assert_eq!(
+            none.len(),
+            0,
+            "a quote in a bound value must not widen the predicate"
+        );
+
+        // Wrong argument counts and empty binary are refused before anything is
+        // sent, and the same session keeps working.
+        let sql = format!("SELECT id FROM {table} WHERE id = ? AND s IS NOT NULL");
+        assert!(client.query(&sql, &[Value::Int(1), Value::Int(2)]).is_err());
+        assert!(client
+            .execute(
+                &format!("INSERT INTO {table} (id, b) VALUES (?, ?)"),
+                &[Value::Int(5), Value::Bytes(vec![])]
+            )
+            .is_err());
+        assert!(client
+            .query(&format!("SELECT id FROM {table} WHERE id = ?"), &[])
+            .is_err());
+        assert_eq!(
+            client
+                .query(&sql, &[Value::Int(1)])
+                .expect("still usable")
+                .len(),
+            1
+        );
+
+        // An uncommitted bound insert is rolled back; the statement can run repeatedly.
+        client.set_auto_commit(false);
+        for id in 10..13 {
+            let n = client
+                .execute(
+                    &format!("INSERT INTO {table} (id, s) VALUES (?, ?)"),
+                    &[Value::Int(id), Value::from("r")],
+                )
+                .expect("bound insert in transaction");
+            assert_eq!(n, 1);
+        }
+        client.rollback().expect("rollback");
+        client.set_auto_commit(true);
+        let left = client
+            .query(
+                &format!("SELECT id FROM {table} WHERE id >= ?"),
+                &[Value::Int(10)],
+            )
+            .expect("count after rollback");
+        assert_eq!(left.len(), 0, "rolled-back bound inserts must not persist");
+
+        // A prepared statement runs repeatedly with different values.
+        let mut stmt = client
+            .prepare(&format!("INSERT INTO {table} (id, s) VALUES (?, ?)"))
+            .expect("prepare");
+        for id in 20..23 {
+            let n = stmt
+                .execute(
+                    &mut client,
+                    &[Value::Int(id), Value::from(format!("v{id}"))],
+                )
+                .expect("repeat");
+            assert_eq!(n, 1);
+        }
+        assert!(
+            stmt.execute(&mut client, &[Value::Int(99)]).is_err(),
+            "too few parameters"
+        );
+        stmt.close(&mut client).expect("close");
+        let rows = client
+            .query(
+                &format!("SELECT s FROM {table} WHERE id BETWEEN ? AND ? ORDER BY id"),
+                &[Value::Int(20), Value::Int(22)],
+            )
+            .expect("read back");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.rows[2][0], Value::from("v22"));
+    }));
+    let _ = client.execute(&format!("DROP TABLE {table}"), &[]);
+    let _ = client.close();
+    if let Err(p) = outcome {
+        std::panic::resume_unwind(p);
+    }
+}
+
+// ─── Two-session transaction visibility ──────────────────────────────────────
+
+fn marker_ids(client: &mut Client, table: &str) -> Vec<i32> {
+    let result = client
+        .query(&format!("SELECT id FROM {table} ORDER BY id"), &[])
+        .expect("select markers");
+    result
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Int(v) => *v,
+            other => panic!("expected Int, got: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_two_session_transaction_visibility() {
+    // Run-owned table: unique per process and instant, never a fixed name.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let table = format!("test_rs_vis_{}_{nanos}", std::process::id());
+
+    // A writes with auto-commit off; B reads with auto-commit on, so every
+    // read by B is a fresh transaction. They are two physical CAS sessions.
+    let mut a = Client::connect(&test_dsn()).expect("connect A");
+    let mut b = Client::connect(&test_dsn()).expect("connect B");
+    // Do not inherit the mode from the DSN: B must read in auto-commit, and the
+    // setup DDL must be committed before B looks at it.
+    a.set_auto_commit(true);
+    b.set_auto_commit(true);
+    a.execute(&format!("CREATE TABLE {table} (id INT PRIMARY KEY)"), &[])
+        .expect("create (table must not pre-exist)");
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        a.set_auto_commit(false);
+        a.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
+            .expect("A insert 1");
+        assert_eq!(marker_ids(&mut a, &table), vec![1], "A sees its own write");
+        assert_eq!(
+            marker_ids(&mut b, &table),
+            Vec::<i32>::new(),
+            "B saw uncommitted row"
+        );
+
+        a.commit().expect("A commit");
+        assert_eq!(
+            marker_ids(&mut b, &table),
+            vec![1],
+            "B must see the committed row once"
+        );
+
+        a.execute(&format!("INSERT INTO {table} VALUES (2)"), &[])
+            .expect("A insert 2");
+        assert_eq!(
+            marker_ids(&mut b, &table),
+            vec![1],
+            "B saw an uncommitted second row"
+        );
+        a.rollback().expect("A rollback");
+        assert_eq!(
+            marker_ids(&mut b, &table),
+            vec![1],
+            "B saw a rolled-back row"
+        );
+        assert_eq!(
+            marker_ids(&mut a, &table),
+            vec![1],
+            "A still works after rollback"
+        );
+    }));
+
+    // Clean up run-owned objects whether or not the assertions held.
+    a.set_auto_commit(true);
+    let cleanup = a.execute(&format!("DROP TABLE {table}"), &[]);
+    let _ = a.close();
+    let _ = b.close();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.expect("drop run-owned table");
 }

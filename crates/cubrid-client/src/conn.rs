@@ -8,6 +8,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use cubrid_protocol::constants::SIZE_CAS_INFO;
+use cubrid_protocol::frame::{checked_frame_len, FRAME_PREALLOC_LIMIT};
 
 use crate::dsn::Dsn;
 use crate::Error;
@@ -16,6 +17,7 @@ use crate::Error;
 pub(crate) struct Connection {
     stream: TcpStream,
     cas_info: [u8; SIZE_CAS_INFO],
+    broken: bool,
 }
 
 impl Connection {
@@ -57,6 +59,7 @@ impl Connection {
         Ok(Connection {
             stream,
             cas_info: [0u8; SIZE_CAS_INFO],
+            broken: false,
         })
     }
 
@@ -96,38 +99,47 @@ impl Connection {
 
     /// Receive a framed response.
     ///
-    /// Wire format: `[4-byte DATA_LENGTH (big-endian)][CAS_INFO + body]`
+    /// Wire format: `[4-byte DATA_LENGTH (big-endian)][CAS_INFO (4 bytes)][body (DATA_LENGTH bytes)]`
     ///
-    /// Returns the `CAS_INFO + body` portion (DATA_LENGTH bytes).
+    /// Returns the `CAS_INFO + body` portion.
+    ///
+    /// DATA_LENGTH is checked against [`cubrid_protocol::frame::MAX_RESPONSE_LENGTH`] before any buffer is
+    /// sized from it, and a large frame grows as its bytes arrive. Any error leaves
+    /// the stream at an unknown position, so the connection is marked broken and
+    /// the client must not reuse it.
     pub fn recv_framed(&mut self) -> Result<Vec<u8>, Error> {
-        // Read 4-byte data length
+        let result = self.read_frame();
+        if result.is_err() {
+            self.broken = true;
+        }
+        result
+    }
+
+    fn read_frame(&mut self) -> Result<Vec<u8>, Error> {
         let mut len_buf = [0u8; 4];
         self.stream.read_exact(&mut len_buf)?;
-        let data_len = u32::from_be_bytes(len_buf) as usize;
+        let total_len = checked_frame_len(u32::from_be_bytes(len_buf))?;
 
-        // CUBRID wire: [DATA_LENGTH][CAS_INFO (4 bytes)][body (DATA_LENGTH bytes)]
-        // Read CAS_INFO + body together (total = data_len + SIZE_CAS_INFO).
-        // Wait -- looking at the Go reference: data_len is the length of everything
-        // AFTER DATA_LENGTH, but CAS_INFO is included in the count or not?
-        //
-        // From cubrid-go/conn.go recv():
-        //   totalLen := dataLen + SizeCASInfo  // Read CAS_INFO + body together
-        //
-        // This means DATA_LENGTH = body size (without CAS_INFO), so total to read
-        // is dataLen + 4.
-        //
-        // Actually, looking more carefully at the Go code:
-        //   lenBuf := make([]byte, SizeDataLength)  // 4 bytes
-        //   dataLen := int(binary.BigEndian.Uint32(lenBuf))
-        //   totalLen := dataLen + SizeCASInfo  // SizeCASInfo = 4
-        //   data := make([]byte, totalLen)
-        //
-        // So the wire format is: [4-byte len][4-byte cas_info][len bytes of body]
-        // And we read cas_info + body = len + 4 bytes total.
-        let total_len = data_len + SIZE_CAS_INFO;
-        let mut data = vec![0u8; total_len];
-        self.stream.read_exact(&mut data)?;
+        let mut data = Vec::with_capacity(total_len.min(FRAME_PREALLOC_LIMIT));
+        (&mut self.stream)
+            .take(total_len as u64)
+            .read_to_end(&mut data)?;
+        if data.len() != total_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "CAS response truncated: expected {total_len} bytes, got {}",
+                    data.len()
+                ),
+            )
+            .into());
+        }
         Ok(data)
+    }
+
+    /// Whether a failed read has left this connection unusable.
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     /// Write data and close the connection (best-effort).
@@ -166,5 +178,85 @@ mod tests {
         let mut conn_info = [0u8; SIZE_CAS_INFO];
         conn_info.copy_from_slice(&info);
         assert_eq!(conn_info, [0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    /// Serve `bytes` to the first client that connects, then close.
+    fn serve_once(bytes: Vec<u8>) -> Connection {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.write_all(&bytes);
+        });
+        Connection::connect_to("127.0.0.1", port, Duration::from_secs(5)).unwrap()
+    }
+
+    fn frame(len: u32, body: &[u8]) -> Vec<u8> {
+        let mut v = len.to_be_bytes().to_vec();
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn assert_protocol_error(err: Error) {
+        assert!(
+            matches!(
+                err,
+                Error::Protocol(cubrid_protocol::error::ProtocolError::InvalidPacket(_))
+            ),
+            "expected an InvalidPacket protocol error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn recv_framed_rejects_oversized_length() {
+        for len in [u32::MAX, i32::MAX as u32 + 1] {
+            let mut conn = serve_once(frame(len, &[]));
+            assert_protocol_error(conn.recv_framed().unwrap_err());
+            assert!(conn.is_broken());
+        }
+    }
+
+    #[test]
+    fn recv_framed_returns_cas_info_and_body() {
+        let mut conn = serve_once(frame(3, &[1, 2, 3, 4, 10, 11, 12]));
+        assert_eq!(conn.recv_framed().unwrap(), [1, 2, 3, 4, 10, 11, 12]);
+        assert!(!conn.is_broken());
+    }
+
+    #[test]
+    fn recv_framed_accepts_an_empty_body() {
+        let mut conn = serve_once(frame(0, &[9, 8, 7, 6]));
+        assert_eq!(conn.recv_framed().unwrap(), [9, 8, 7, 6]);
+    }
+
+    #[test]
+    fn recv_framed_accepts_a_frame_larger_than_the_preallocation() {
+        let body = vec![0xAB; FRAME_PREALLOC_LIMIT + 1234];
+        let mut bytes = frame(body.len() as u32, &[0, 0, 0, 0]);
+        bytes.extend_from_slice(&body);
+        let mut conn = serve_once(bytes);
+        let got = conn.recv_framed().unwrap();
+        assert_eq!(got.len(), body.len() + SIZE_CAS_INFO);
+        assert!(got[SIZE_CAS_INFO..].iter().all(|&b| b == 0xAB));
+    }
+
+    #[test]
+    fn recv_framed_rejects_truncated_header_and_body() {
+        for bytes in [vec![0, 0], frame(10, &[0, 0, 0, 0, 1, 2]), frame(1, &[])] {
+            let mut conn = serve_once(bytes);
+            match conn.recv_framed().unwrap_err() {
+                Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+                other => panic!("expected an unexpected-EOF I/O error, got {other:?}"),
+            }
+            assert!(conn.is_broken());
+        }
+    }
+
+    #[test]
+    fn a_lying_header_does_not_preallocate_its_claimed_size() {
+        // Claims about 2 GiB, delivers 8 bytes. Must fail on the missing bytes
+        // quickly, not by sizing a buffer from the header.
+        let mut conn = serve_once(frame(i32::MAX as u32, &[0; 8]));
+        assert!(matches!(conn.recv_framed().unwrap_err(), Error::Io(_)));
     }
 }
