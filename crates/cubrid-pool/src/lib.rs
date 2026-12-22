@@ -422,15 +422,12 @@ impl Drop for AsyncPooledConnection {
     fn drop(&mut self) {
         if let Some(client) = self.client.take() {
             let pool = Arc::clone(&self.pool);
-            if client.is_closed() {
-                // Dead connection — just drop
-                return;
-            }
-            // Spawn a task to return the connection to the pool
+            // Spawn a task to release the lease. A dead connection still
+            // frees its slot, but is not returned to the idle queue.
             tokio::spawn(async move {
                 let mut inner = pool.lock().await;
                 inner.active_count -= 1;
-                if !inner.closed {
+                if !inner.closed && !client.is_closed() {
                     inner.idle.push_back(client);
                 }
             });
