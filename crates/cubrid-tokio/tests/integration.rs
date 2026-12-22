@@ -1194,3 +1194,39 @@ async fn test_async_last_insert_id_no_insert() {
 
     client.close().await.expect("close");
 }
+
+// ─── Prepared statement ownership ────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_statement_is_bound_to_its_own_session() {
+    let mut a = Client::connect(&test_dsn()).await.expect("connect A");
+    let mut b = Client::connect(&test_dsn()).await.expect("connect B");
+
+    let mut stmt = a.prepare("SELECT 1 + 1").await.expect("prepare on A");
+
+    // Another session must be refused, never sent a handle it does not own.
+    assert!(stmt.query_with(&mut b, &[]).await.is_err());
+    assert!(stmt.execute(&mut b, &[]).await.is_err());
+    assert!(stmt.close(&mut b).await.is_err());
+    assert!(
+        !b.is_closed(),
+        "refusing a foreign statement must not harm B"
+    );
+    assert_eq!(
+        b.query("SELECT 2", &[]).await.expect("B still works").len(),
+        1
+    );
+
+    // The owner can still use it repeatedly, then close it once.
+    for _ in 0..3 {
+        let rows = stmt.query_with(&mut a, &[]).await.expect("owner query");
+        assert_eq!(rows.len(), 1);
+    }
+    stmt.close(&mut a).await.expect("owner close");
+    stmt.close(&mut a).await.expect("close is idempotent");
+    assert!(
+        stmt.query_with(&mut a, &[]).await.is_err(),
+        "closed statement must not run"
+    );
+}

@@ -998,6 +998,7 @@ fn test_prepared_statement_query_error() {
 
     // Also test Statement::query() returns error
     let mut stmt2 = client.prepare("SELECT 1").expect("prepare 2");
+    #[allow(deprecated)]
     let result2 = stmt2.query(&[]);
     assert!(result2.is_err(), "Statement::query should return error");
     stmt2.close(&mut client).expect("close stmt2");
@@ -1135,4 +1136,37 @@ fn test_last_insert_id_no_insert() {
     assert!(id.is_empty() || id == "0", "expected empty or 0, got: {id}");
 
     client.close().expect("close");
+}
+
+// ─── Prepared statement ownership ────────────────────────────────────────────
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_statement_is_bound_to_its_own_session() {
+    let mut a = Client::connect(&test_dsn()).expect("connect A");
+    let mut b = Client::connect(&test_dsn()).expect("connect B");
+
+    let mut stmt = a.prepare("SELECT 1 + 1").expect("prepare on A");
+
+    // Another session must be refused, never sent a handle it does not own.
+    assert!(stmt.query_with(&mut b, &[]).is_err());
+    assert!(stmt.execute(&mut b, &[]).is_err());
+    assert!(stmt.close(&mut b).is_err());
+    assert!(
+        !b.is_closed(),
+        "refusing a foreign statement must not harm B"
+    );
+    assert_eq!(b.query("SELECT 2", &[]).expect("B still works").len(), 1);
+
+    // The owner can still use it repeatedly, then close it once.
+    for _ in 0..3 {
+        let rows = stmt.query_with(&mut a, &[]).expect("owner query");
+        assert_eq!(rows.len(), 1);
+    }
+    stmt.close(&mut a).expect("owner close");
+    stmt.close(&mut a).expect("close is idempotent");
+    assert!(
+        stmt.query_with(&mut a, &[]).is_err(),
+        "closed statement must not run"
+    );
 }
