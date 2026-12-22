@@ -34,6 +34,27 @@ FUZZ_ITERATIONS=2000000 cargo test --release -p cubrid-protocol --test fuzz_deco
 
 A panic prints the failing bytes; add them as a unit test next to the decoder.
 
+## Session replay
+
+`crates/cubrid-client/tests/fixtures/session-11.4.hex` is one session recorded from a
+disposable database holding only the synthetic rows in
+`tests/support/scenario.rs`. Both clients replay it offline (`tests/replay.rs` in
+each crate): request bytes must match, replies arrive fragmented, and cutting or
+stalling a reply must retire the session without a retry.
+
+Provenance: recorded on CUBRID 11.4.5.1866-e9c17f7, image
+`cubrid/cubrid@sha256:36bfafdc98a5b3211291764532cd3d241def03d17f4836e86b11e4f7afa3e13b`,
+with the project's own proxy; no third-party code or captures. Regenerate after
+changing the scenario or the requests the drivers send:
+
+```sh
+F=crates/cubrid-client/tests/fixtures/session-11.4.hex
+python3 crates/cubrid-client/tests/replay_tools/record_proxy.py 33999 33000 $F &
+cargo run -p cubrid-client --example record_replay -- 'cubrid://dba:@127.0.0.1:33999/testdb'
+```
+
+Keep the Tokio scenario (`crates/cubrid-tokio/tests/support/scenario.rs`) in step.
+
 ## Live CUBRID setup
 
 The repository contains `docker-compose.yml` with default CUBRID 11.4 (override with `CUBRID_VERSION=11.2 docker compose up -d` to investigate an older server), `CUBRID_DB=testdb` and host port 33000. Integration helpers use **both** `CUBRID_TEST_URL` (clients) and `CUBRID_DSN` (pool). Run only with an isolated disposable broker/database:
