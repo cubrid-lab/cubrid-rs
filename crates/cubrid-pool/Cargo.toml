@@ -17,6 +17,9 @@ cubrid-tokio = { path = "../cubrid-tokio" }
 tokio.workspace = true
 thiserror.workspace = true
 
+[features]
+tls = ["cubrid-client/tls", "cubrid-tokio/tls"]
+
 [dev-dependencies]
 cubrid-protocol = { path = "../cubrid-protocol" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

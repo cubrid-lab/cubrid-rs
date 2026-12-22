@@ -5,7 +5,7 @@
 ## Native Rust workspace
 
 The workspace contains four crates:
-`cubrid-protocol` (bounded CAS framing/codecs), `cubrid-client` (sync), `cubrid-tokio` (async), `cubrid-pool` (pool). Their manifests inherit `workspace.package.version = 0.1.0`, edition 2021 and **declared MSRV 1.85**. CI builds and runs the unit tests (`--lib`) on **1.85 and stable**; `scripts/check_msrv_sync.py` checks the manifest against the CI matrix and the version stated in `README.md`, `CONTRIBUTING.md`, `llms.txt` and `docs/PRD.md`; other documents, including this one and `docs/RELEASE_POLICY.md`, must be updated by hand. Live CUBRID tests run on stable only.
+`cubrid-protocol` (bounded CAS framing/codecs), `cubrid-client` (sync), `cubrid-tokio` (async), `cubrid-pool` (pool). Their manifests inherit `workspace.package.version = 0.1.0`, edition 2021 and **declared MSRV 1.85**. CI builds and runs every test that needs no server, with and without `--all-features`, on **1.85 and stable**; `scripts/check_msrv_sync.py` checks the manifest against the CI matrix and the version stated in `README.md`, `CONTRIBUTING.md`, `llms.txt` and `docs/PRD.md`; other documents, including this one and `docs/RELEASE_POLICY.md`, must be updated by hand. Live CUBRID tests run on stable only.
 
 Use rustup with a toolchain supporting Cargo, rustfmt and clippy, then:
 
@@ -16,7 +16,7 @@ rustc --version
 cargo --version
 cargo fmt --all -- --check
 cargo clippy --workspace -- -D warnings
-cargo test --workspace --lib
+cargo test --workspace
 cargo build --workspace
 ```
 
@@ -54,6 +54,18 @@ cargo run -p cubrid-client --example record_replay -- 'cubrid://dba:@127.0.0.1:3
 ```
 
 Keep the Tokio scenario (`crates/cubrid-tokio/tests/support/scenario.rs`) in step.
+
+## TLS tests
+
+`cargo test --features tls` covers trust, host name, downgrade and stall cases
+against an in-process broker. For the live case, use a disposable container:
+
+```sh
+docker run -d --name cubrid-tls -e CUBRID_DB=testdb -p 33115:33000 cubrid/cubrid:11.4
+scripts/tls_broker.sh cubrid-tls /tmp/cubrid-tls-certs
+CUBRID_TLS_URL='cubrid://dba:@localhost:33115/testdb?ssl=true&ssl_ca=/tmp/cubrid-tls-certs/ca.pem' \
+  cargo test --workspace --all-features --test tls -- --ignored
+```
 
 ## Live CUBRID setup
 

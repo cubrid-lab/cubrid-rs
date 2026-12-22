@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+- Opt-in TLS (`tls` cargo feature; DSN `ssl=true`, `ssl_ca=...`) for brokers with
+  `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
+
 ### Fixed
 - Hostile element counts in CAS replies are rejected instead of aborting the
   process on allocation; negative FETCH and row counts no longer loop or overflow (#76).

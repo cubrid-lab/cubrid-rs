@@ -42,6 +42,9 @@
 
 mod conn;
 mod dsn;
+#[cfg(feature = "tls")]
+#[doc(hidden)]
+pub mod tls;
 
 pub use dsn::Dsn;
 
@@ -138,12 +141,25 @@ impl Client {
 
     /// Connect using a pre-parsed [`Dsn`].
     pub fn connect_with_dsn(dsn: &Dsn) -> Result<Self, Error> {
+        #[cfg(not(feature = "tls"))]
+        if dsn.ssl {
+            return Err(Error::InvalidDsn(
+                "ssl=true requires the `tls` cargo feature".to_string(),
+            ));
+        }
+        // Load the trust roots before touching the network.
+        #[cfg(feature = "tls")]
+        let tls = dsn.ssl.then(|| tls::client_config(dsn)).transpose()?;
         // Connect, redirect and open-database share one deadline.
         let deadline = conn::deadline_after(dsn.timeout);
         let mut conn = Connection::connect_to(&dsn.host, dsn.port, dsn.timeout, deadline)?;
 
         // Step 1: Broker handshake — send ClientInfoExchange (10 bytes)
-        let exchange = handshake::write_client_info_exchange();
+        let exchange = if dsn.ssl {
+            handshake::write_ssl_client_info_exchange()
+        } else {
+            handshake::write_client_info_exchange()
+        };
         conn.write_raw(&exchange)?;
 
         // Step 2: Read 4-byte redirect port
@@ -161,6 +177,12 @@ impl Client {
         // Step 3: If redirect_port > 0, reconnect to the CAS port
         if redirect_port > 0 {
             conn = Connection::connect_to(&dsn.host, redirect_port as u16, dsn.timeout, deadline)?;
+        }
+
+        // Nothing sensitive has been sent yet: credentials follow inside TLS.
+        #[cfg(feature = "tls")]
+        if let Some((config, name)) = tls {
+            conn = conn.start_tls(config, name)?;
         }
 
         // Step 4: Send OpenDatabase (628 bytes, unframed)

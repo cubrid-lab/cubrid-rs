@@ -73,7 +73,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   test:
     needs: impact
@@ -90,8 +92,11 @@ jobs:
           toolchain: ${{ matrix.rust }}
       - name: Build
         run: cargo build --workspace
+      # Everything that needs no server: unit, offline integration and doc tests.
       - name: Run tests
-        run: cargo test --workspace --lib
+        run: |
+          cargo test --workspace
+          cargo test --workspace --all-features
 
   integration:
     name: integration (11.4)
@@ -136,6 +141,17 @@ jobs:
           passed=$(awk '/^test result: ok\./ {n += $4} END {print n + 0}' "$RUNNER_TEMP/live-tests.log")
           echo "Live tests passed: $passed" | tee -a "$GITHUB_STEP_SUMMARY"
           [[ "$passed" -gt 0 ]] || { echo "::error::No live CUBRID test ran"; exit 1; }
+      # Last: this leaves the service accepting TLS clients only.
+      - name: Run TLS tests against the reconfigured broker
+        run: |
+          set -euo pipefail
+          id=$(docker ps --filter "ancestor=cubrid/cubrid:11.4" -q | head -n 1)
+          scripts/tls_broker.sh "$id" "$RUNNER_TEMP/tls"
+          export CUBRID_TLS_URL="cubrid://dba:@localhost:33000/testdb?ssl=true&ssl_ca=$RUNNER_TEMP/tls/ca.pem"
+          cargo test --workspace --all-features --test tls -- --ignored 2>&1 | tee "$RUNNER_TEMP/tls-tests.log"
+          passed=$(awk '/^test result: ok\./ {n += $4} END {print n + 0}' "$RUNNER_TEMP/tls-tests.log")
+          echo "Live TLS tests passed: $passed" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$passed" -eq 2 ]] || { echo "::error::Expected the sync and Tokio TLS cases"; exit 1; }
 
   ci-gate:
     name: CI gate

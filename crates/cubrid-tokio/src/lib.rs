@@ -147,10 +147,27 @@ impl Client {
     }
 
     async fn handshake(dsn: &Dsn) -> Result<Self, Error> {
+        #[cfg(not(feature = "tls"))]
+        if dsn.ssl {
+            return Err(Error::InvalidDsn(
+                "ssl=true requires the `tls` cargo feature".to_string(),
+            ));
+        }
+        // Load the trust roots before touching the network.
+        #[cfg(feature = "tls")]
+        let tls = dsn
+            .ssl
+            .then(|| cubrid_client::tls::client_config(dsn))
+            .transpose()?;
+
         let mut conn = AsyncConnection::connect(&dsn.host, dsn.port, dsn.timeout).await?;
 
         // Step 1: Broker handshake — send ClientInfoExchange (10 bytes)
-        let exchange = handshake::write_client_info_exchange();
+        let exchange = if dsn.ssl {
+            handshake::write_ssl_client_info_exchange()
+        } else {
+            handshake::write_client_info_exchange()
+        };
         conn.write_raw(&exchange).await?;
 
         // Step 2: Read 4-byte redirect port
@@ -168,6 +185,12 @@ impl Client {
         // Step 3: If redirect_port > 0, reconnect to the CAS port
         if redirect_port > 0 {
             conn = AsyncConnection::connect(&dsn.host, redirect_port as u16, dsn.timeout).await?;
+        }
+
+        // Nothing sensitive has been sent yet: credentials follow inside TLS.
+        #[cfg(feature = "tls")]
+        if let Some((config, name)) = tls {
+            conn = conn.start_tls(config, name).await?;
         }
 
         // Step 4: Send OpenDatabase (628 bytes, unframed)
