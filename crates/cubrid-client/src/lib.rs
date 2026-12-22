@@ -195,14 +195,21 @@ impl Client {
     /// # Ok::<(), cubrid_client::Error>(())
     /// ```
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, Error> {
+        if !params.is_empty() {
+            // Parameters travel as typed bind values, never as SQL text: prepare,
+            // execute with the bound values, then release the handle.
+            let mut stmt = self.prepare(sql)?;
+            let result = stmt.execute(self, params);
+            let _ = stmt.close(self);
+            return result;
+        }
         let auto_commit = self.auto_commit;
         self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
         let conn = self.conn_mut()?;
 
-        let final_sql = interpolate_params(sql, params);
         let cas_info = conn.cas_info();
-        let req = request::write_prepare_and_execute(&final_sql, auto_commit, &cas_info);
+        let req = request::write_prepare_and_execute(sql, auto_commit, &cas_info);
         conn.send_framed(&req)?;
         let resp = conn.recv_framed()?;
 
@@ -238,14 +245,21 @@ impl Client {
     /// # Ok::<(), cubrid_client::Error>(())
     /// ```
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult, Error> {
+        if !params.is_empty() {
+            // Parameters travel as typed bind values, never as SQL text: prepare,
+            // execute with the bound values, then release the handle.
+            let mut stmt = self.prepare(sql)?;
+            let result = stmt.query_with(self, params);
+            let _ = stmt.close(self);
+            return result;
+        }
         let auto_commit = self.auto_commit;
         self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
         let conn = self.conn_mut()?;
 
-        let final_sql = interpolate_params(sql, params);
         let cas_info = conn.cas_info();
-        let req = request::write_prepare_and_execute(&final_sql, auto_commit, &cas_info);
+        let req = request::write_prepare_and_execute(sql, auto_commit, &cas_info);
         conn.send_framed(&req)?;
         let resp = conn.recv_framed()?;
 
@@ -314,7 +328,6 @@ impl Client {
             bind_count: result.bind_count,
             columns: result.columns,
             closed: false,
-            sql: sql.to_string(),
             session: self.session,
         })
     }
@@ -487,17 +500,18 @@ impl Drop for Client {
 ///
 /// A statement belongs to the client (CAS session) that prepared it: `execute`,
 /// `query_with` and `close` return an error for any other client instead of
-/// sending it a handle it does not own. With no parameters the prepared handle is
-/// executed; with parameters they are interpolated into the SQL text and sent as
-/// one PrepareAndExecute request, not bound server-side (typed FC=2/FC=3 binding
-/// is tracked separately).
+/// sending it a handle it does not own.
+///
+/// Parameters are bound server-side as typed values (Execute, function code 3),
+/// separate from the SQL text. The number of parameters must equal the number of
+/// `?` placeholders, and an empty byte string is rejected because the server
+/// would read it as NULL; both errors are returned before anything is sent.
 pub struct Statement {
     query_handle: i32,
     statement_type: StatementType,
     bind_count: i32,
     columns: Vec<ColumnMetaData>,
     closed: bool,
-    sql: String,
     /// Id of the client (CAS session) that prepared this statement.
     session: u64,
 }
@@ -523,13 +537,7 @@ impl Statement {
             return Err(Error::ConnectionClosed);
         }
         self.check_owner(client)?;
-        if !params.is_empty() {
-            // Parameters are not bound to this prepared handle. They are substituted
-            // into the SQL text on the client (`interpolate_params`) and the result is
-            // sent as one PrepareAndExecute request (function code 41), because CAS
-            // server-side binding is not reliable for every statement type.
-            return client.execute(&self.sql, params);
-        }
+        request::check_bind_params(self.bind_count, params)?;
         let auto_commit = client.auto_commit;
         client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
@@ -582,13 +590,7 @@ impl Statement {
             return Err(Error::ConnectionClosed);
         }
         self.check_owner(client)?;
-        if !params.is_empty() {
-            // Parameters are not bound to this prepared handle. They are substituted
-            // into the SQL text on the client (`interpolate_params`) and the result is
-            // sent as one PrepareAndExecute request (function code 41), because CAS
-            // server-side binding is not reliable for every statement type.
-            return client.query(&self.sql, params);
-        }
+        request::check_bind_params(self.bind_count, params)?;
         let auto_commit = client.auto_commit;
         client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
@@ -724,262 +726,9 @@ fn parse_simple_response(data: &[u8]) -> Result<[u8; SIZE_CAS_INFO], Error> {
     Ok(cas_info)
 }
 
-/// Interpolate bind parameters into the SQL string using client-side substitution.
-///
-/// This matches the approach used by cubrid-go and pycubrid: replace `?` placeholders
-/// with escaped literal values. This is necessary because CUBRID's CAS protocol
-/// does not reliably support server-side bind parameters for all statement types.
-fn interpolate_params(sql: &str, params: &[Value]) -> String {
-    if params.is_empty() {
-        return sql.to_string();
-    }
-
-    let mut result = String::with_capacity(sql.len() + params.len() * 16);
-    let mut param_idx = 0;
-    let mut chars = sql.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '?' && param_idx < params.len() {
-            result.push_str(&format_value(&params[param_idx]));
-            param_idx += 1;
-        } else if ch == '\'' {
-            // Skip through string literals without replacing ? inside them
-            result.push(ch);
-            for inner in chars.by_ref() {
-                result.push(inner);
-                if inner == '\'' {
-                    break;
-                }
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
-
-/// Format a Value as a SQL literal.
-fn format_value(value: &Value) -> String {
-    match value {
-        Value::Null => "NULL".to_string(),
-        Value::Bool(v) => if *v { "1" } else { "0" }.to_string(),
-        Value::Short(v) => v.to_string(),
-        Value::Int(v) => v.to_string(),
-        Value::Long(v) => v.to_string(),
-        Value::Float(v) => v.to_string(),
-        Value::Double(v) => v.to_string(),
-        Value::String(v) => {
-            let escaped = v.replace('\'', "''");
-            format!("'{escaped}'")
-        }
-        Value::Bytes(v) => {
-            let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
-            format!("X'{hex}'")
-        }
-        Value::Date { year, month, day } => {
-            format!("DATE'{year:04}-{month:02}-{day:02}'")
-        }
-        Value::Time {
-            hour,
-            minute,
-            second,
-        } => {
-            format!("TIME'{hour:02}:{minute:02}:{second:02}'")
-        }
-        Value::Timestamp {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-        } => {
-            format!("TIMESTAMP'{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}'")
-        }
-        Value::Datetime {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            ms,
-        } => {
-            format!(
-                "DATETIME'{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{ms:03}'"
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_interpolate_no_params() {
-        let sql = "SELECT * FROM t";
-        assert_eq!(interpolate_params(sql, &[]), sql);
-    }
-
-    #[test]
-    fn test_interpolate_int_param() {
-        let sql = "SELECT * FROM t WHERE id = ?";
-        let result = interpolate_params(sql, &[Value::Int(42)]);
-        assert_eq!(result, "SELECT * FROM t WHERE id = 42");
-    }
-
-    #[test]
-    fn test_interpolate_string_param() {
-        let sql = "INSERT INTO t (name) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::from("hello")]);
-        assert_eq!(result, "INSERT INTO t (name) VALUES ('hello')");
-    }
-
-    #[test]
-    fn test_interpolate_string_with_quotes() {
-        let sql = "INSERT INTO t (name) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::from("it's")]);
-        assert_eq!(result, "INSERT INTO t (name) VALUES ('it''s')");
-    }
-
-    #[test]
-    fn test_interpolate_null() {
-        let sql = "INSERT INTO t (name) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::Null]);
-        assert_eq!(result, "INSERT INTO t (name) VALUES (NULL)");
-    }
-
-    #[test]
-    fn test_interpolate_multiple_params() {
-        let sql = "INSERT INTO t (a, b, c) VALUES (?, ?, ?)";
-        let result = interpolate_params(
-            sql,
-            &[
-                Value::Int(1),
-                Value::from("two"),
-                Value::Double(std::f64::consts::PI),
-            ],
-        );
-        assert_eq!(
-            result,
-            format!(
-                "INSERT INTO t (a, b, c) VALUES (1, 'two', {})",
-                std::f64::consts::PI
-            )
-        );
-    }
-
-    #[test]
-    fn test_interpolate_preserves_quoted_question_mark() {
-        let sql = "SELECT * FROM t WHERE name = '?' AND id = ?";
-        let result = interpolate_params(sql, &[Value::Int(1)]);
-        assert_eq!(result, "SELECT * FROM t WHERE name = '?' AND id = 1");
-    }
-
-    #[test]
-    fn test_interpolate_bool() {
-        let sql = "INSERT INTO t (flag) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::Bool(true)]);
-        assert_eq!(result, "INSERT INTO t (flag) VALUES (1)");
-    }
-
-    #[test]
-    fn test_interpolate_bytes() {
-        let sql = "INSERT INTO t (data) VALUES (?)";
-        let result = interpolate_params(sql, &[Value::Bytes(vec![0xCA, 0xFE])]);
-        assert_eq!(result, "INSERT INTO t (data) VALUES (X'cafe')");
-    }
-
-    #[test]
-    fn test_interpolate_date() {
-        let sql = "INSERT INTO t (d) VALUES (?)";
-        let result = interpolate_params(
-            sql,
-            &[Value::Date {
-                year: 2024,
-                month: 6,
-                day: 15,
-            }],
-        );
-        assert_eq!(result, "INSERT INTO t (d) VALUES (DATE'2024-06-15')");
-    }
-
-    #[test]
-    fn test_interpolate_time() {
-        let sql = "INSERT INTO t (t) VALUES (?)";
-        let result = interpolate_params(
-            sql,
-            &[Value::Time {
-                hour: 14,
-                minute: 30,
-                second: 45,
-            }],
-        );
-        assert_eq!(result, "INSERT INTO t (t) VALUES (TIME'14:30:45')");
-    }
-
-    #[test]
-    fn test_interpolate_timestamp() {
-        let sql = "INSERT INTO t (ts) VALUES (?)";
-        let result = interpolate_params(
-            sql,
-            &[Value::Timestamp {
-                year: 2024,
-                month: 6,
-                day: 15,
-                hour: 14,
-                minute: 30,
-                second: 45,
-            }],
-        );
-        assert_eq!(
-            result,
-            "INSERT INTO t (ts) VALUES (TIMESTAMP'2024-06-15 14:30:45')"
-        );
-    }
-
-    #[test]
-    fn test_interpolate_datetime() {
-        let sql = "INSERT INTO t (dt) VALUES (?)";
-        let result = interpolate_params(
-            sql,
-            &[Value::Datetime {
-                year: 2024,
-                month: 6,
-                day: 15,
-                hour: 14,
-                minute: 30,
-                second: 45,
-                ms: 123,
-            }],
-        );
-        assert_eq!(
-            result,
-            "INSERT INTO t (dt) VALUES (DATETIME'2024-06-15 14:30:45.123')"
-        );
-    }
-
-    #[test]
-    fn test_format_value_long() {
-        assert_eq!(format_value(&Value::Long(9999999999)), "9999999999");
-    }
-
-    #[test]
-    fn test_format_value_float() {
-        let s = format_value(&Value::Float(1.5));
-        assert!(s.starts_with("1.5"));
-    }
-
-    #[test]
-    fn test_format_value_short() {
-        assert_eq!(format_value(&Value::Short(42)), "42");
-    }
-
-    #[test]
-    fn test_format_value_bool_false() {
-        assert_eq!(format_value(&Value::Bool(false)), "0");
-    }
 
     #[test]
     fn test_query_result_column_names() {
@@ -1085,7 +834,6 @@ mod tests {
             bind_count: 3,
             columns: vec![],
             closed: false,
-            sql: String::new(),
             session: 0,
         };
         assert_eq!(stmt.bind_count(), 3);
@@ -1148,7 +896,6 @@ mod tests {
             bind_count: 0,
             columns: vec![],
             closed: false,
-            sql: "SELECT 1".to_string(),
             session,
         }
     }

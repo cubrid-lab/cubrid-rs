@@ -1230,3 +1230,226 @@ async fn test_async_statement_is_bound_to_its_own_session() {
         "closed statement must not run"
     );
 }
+
+// ─── Typed parameter binding ─────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_bound_parameters_round_trip() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let table = format!("test_async_bind_{}_{nanos}", std::process::id());
+    let mut owner = Client::connect(&test_dsn()).await.expect("connect");
+    owner
+        .execute(
+            &format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, s VARCHAR(200), b BIT VARYING(64), \
+                 n NUMERIC(10,2), d DATE, tm TIME, ts TIMESTAMP, dt DATETIME, big BIGINT, \
+                 f DOUBLE, nul VARCHAR(10))"
+            ),
+            &[],
+        )
+        .await
+        .expect("create");
+
+    let body_table = table.clone();
+    let outcome = tokio::spawn(async move {
+        let table = body_table;
+        let mut client = Client::connect(&test_dsn()).await.expect("connect body");
+        // Text that would alter the statement if it were spliced into the SQL.
+        let hostile = "O'Brien \\ \"q\" '); DROP TABLE x; -- ? \u{20ac}\u{1f980}";
+        let bytes = vec![0u8, 1, 0x27, 0xff, 0x5c];
+        client
+            .execute(
+                &format!("INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+                &[
+                    Value::Int(1),
+                    Value::from(hostile),
+                    Value::Bytes(bytes.clone()),
+                    Value::from("12345.67"),
+                    Value::Date {
+                        year: 2024,
+                        month: 2,
+                        day: 29,
+                    },
+                    Value::Time {
+                        hour: 23,
+                        minute: 59,
+                        second: 58,
+                    },
+                    Value::Timestamp {
+                        year: 2024,
+                        month: 2,
+                        day: 29,
+                        hour: 1,
+                        minute: 2,
+                        second: 3,
+                    },
+                    Value::Datetime {
+                        year: 2024,
+                        month: 2,
+                        day: 29,
+                        hour: 1,
+                        minute: 2,
+                        second: 3,
+                        ms: 456,
+                    },
+                    Value::Long(i64::MAX),
+                    Value::Double(-2.5),
+                    Value::Null,
+                ],
+            )
+            .await
+            .expect("bound insert");
+
+        let rows = client
+            .query(
+                &format!("SELECT * FROM {table} WHERE id = ?"),
+                &[Value::Int(1)],
+            )
+            .await
+            .expect("bound select");
+        assert_eq!(rows.len(), 1);
+        let row = &rows.rows[0];
+        assert_eq!(row[1], Value::from(hostile));
+        assert_eq!(row[2], Value::Bytes(bytes));
+        assert_eq!(
+            row[4],
+            Value::Date {
+                year: 2024,
+                month: 2,
+                day: 29
+            }
+        );
+        assert_eq!(
+            row[5],
+            Value::Time {
+                hour: 23,
+                minute: 59,
+                second: 58
+            }
+        );
+        assert_eq!(
+            row[6],
+            Value::Timestamp {
+                year: 2024,
+                month: 2,
+                day: 29,
+                hour: 1,
+                minute: 2,
+                second: 3
+            }
+        );
+        assert_eq!(
+            row[7],
+            Value::Datetime {
+                year: 2024,
+                month: 2,
+                day: 29,
+                hour: 1,
+                minute: 2,
+                second: 3,
+                ms: 456
+            }
+        );
+        assert_eq!(row[8], Value::Long(i64::MAX));
+        assert_eq!(row[9], Value::Double(-2.5));
+        assert_eq!(row[10], Value::Null);
+
+        let none = client
+            .query(
+                &format!("SELECT id FROM {table} WHERE s = ?"),
+                &[Value::from("x' OR '1'='1")],
+            )
+            .await
+            .expect("hostile predicate");
+        assert_eq!(
+            none.len(),
+            0,
+            "a quote in a bound value must not widen the predicate"
+        );
+
+        // Wrong counts and empty binary are refused before anything is sent.
+        let sql = format!("SELECT id FROM {table} WHERE id = ? AND s IS NOT NULL");
+        assert!(client
+            .query(&sql, &[Value::Int(1), Value::Int(2)])
+            .await
+            .is_err());
+        assert!(client
+            .execute(
+                &format!("INSERT INTO {table} (id, b) VALUES (?, ?)"),
+                &[Value::Int(5), Value::Bytes(vec![])]
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            client
+                .query(&sql, &[Value::Int(1)])
+                .await
+                .expect("still usable")
+                .len(),
+            1
+        );
+
+        // An uncommitted bound insert is rolled back.
+        client.set_auto_commit(false);
+        for id in 10..13 {
+            let n = client
+                .execute(
+                    &format!("INSERT INTO {table} (id, s) VALUES (?, ?)"),
+                    &[Value::Int(id), Value::from("r")],
+                )
+                .await
+                .expect("bound insert in transaction");
+            assert_eq!(n, 1);
+        }
+        client.rollback().await.expect("rollback");
+        client.set_auto_commit(true);
+        let left = client
+            .query(
+                &format!("SELECT id FROM {table} WHERE id >= ?"),
+                &[Value::Int(10)],
+            )
+            .await
+            .expect("count after rollback");
+        assert_eq!(left.len(), 0, "rolled-back bound inserts must not persist");
+
+        // A prepared statement runs repeatedly with different values.
+        let mut stmt = client
+            .prepare(&format!("INSERT INTO {table} (id, s) VALUES (?, ?)"))
+            .await
+            .expect("prepare");
+        for id in 20..23 {
+            let n = stmt
+                .execute(
+                    &mut client,
+                    &[Value::Int(id), Value::from(format!("v{id}"))],
+                )
+                .await
+                .expect("repeat");
+            assert_eq!(n, 1);
+        }
+        assert!(stmt.execute(&mut client, &[Value::Int(99)]).await.is_err());
+        stmt.close(&mut client).await.expect("close");
+        let rows = client
+            .query(
+                &format!("SELECT s FROM {table} WHERE id BETWEEN ? AND ? ORDER BY id"),
+                &[Value::Int(20), Value::Int(22)],
+            )
+            .await
+            .expect("read back");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.rows[2][0], Value::from("v22"));
+        let _ = client.close().await;
+    })
+    .await;
+
+    // Clean up run-owned objects whether or not the assertions held.
+    let _ = owner.execute(&format!("DROP TABLE {table}"), &[]).await;
+    let _ = owner.close().await;
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
