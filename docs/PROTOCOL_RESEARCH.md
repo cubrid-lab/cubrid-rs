@@ -1,5 +1,11 @@
 # CUBRID CAS Protocol — Reverse Engineering Documentation
 
+> **TLS (observed on CUBRID 11.4.5, `SSL=ON`):** the client sends the 10-byte
+> handshake with magic `CUBRS` instead of `CUBRK`; the broker answers the 4-byte
+> redirect port in clear text, then expects a TLS handshake (TLS 1.3 negotiated)
+> on the CAS socket, and OpenDatabase and all later packets travel inside TLS.
+> A mismatch between the magic and the broker setting is answered with `-1103`.
+
 This document tells the story of how the CUBRID CAS (Common Application Server) binary wire protocol was reverse-engineered to build a pure-Rust database driver from scratch. No official protocol specification exists — every byte layout, handshake sequence, and edge case documented here was decoded by cross-referencing three existing open-source client implementations, writing targeted experiments against live CUBRID servers, and carefully reading server-side C source code when the clients disagreed.
 
 **Why this matters**: cubrid-rs is the first CUBRID driver built entirely by protocol analysis. There are no C bindings, no FFI calls, no shared libraries. The TCP connection speaks raw CAS frames. This document captures not just *what* the protocol looks like, but *how* we figured it out and *where* we got stuck.

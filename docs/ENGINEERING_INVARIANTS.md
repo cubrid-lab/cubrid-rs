@@ -15,7 +15,7 @@ cubrid-rs must verify its own published interface, negative and failure paths, t
 3. **Cancellation/timeout uncertainty:** dropping or cancelling a Tokio future after request send must not transparently replay SQL or leak an unread framed response into a later command. Dispose/retire unsafe connections. Sync and Tokio clients share the CUBRID protocol contract but need different runtime-specific tests and ownership.
 4. **Transaction and pool ownership:** tie transaction, cursor and pool lease lifetimes to a valid connection; no release of a connection to another task while its transaction or cursor is active. Report failed begin, commit, rollback and close with their error causes; never silently commit after a failed rollback.
 5. **Value fidelity:** use idiomatic Rust typed `Result` and `Option` for NULL; preserve BIGINT, decimal precision, binary and date/time meaning. Collections (SET/MULTISET/SEQUENCE) have different ordering/multiplicity rules; verify true round trips, no guessed conversions.
-6. **Independent confirmation:** `cargo test --workspace --lib`, live `--ignored` suites, `cargo fmt`, Clippy, crate packaging and MSRV are separate checks. Compare selected SQL/transaction scenarios to JDBC on the *same CUBRID version*; do not copy another driver's implementation.
+6. **Independent confirmation:** `cargo test --workspace`, live `--ignored` suites, `cargo fmt`, Clippy, crate packaging and MSRV are separate checks. Compare selected SQL/transaction scenarios to JDBC on the *same CUBRID version*; do not copy another driver's implementation.
 
 ## Per-crate review matrix
 

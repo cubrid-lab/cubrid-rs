@@ -157,6 +157,34 @@ is replayed: after a timed-out write or commit the outcome is unknown. Raise it
 for statements that legitimately run long. In the sync client, DNS resolution is
 not covered.
 
+## TLS
+
+For brokers configured with `SSL=ON`. Enable the `tls` cargo feature (of
+`cubrid-client`, `cubrid-tokio` or `cubrid-pool`) and add `ssl=true` to the DSN:
+
+```text
+cubrid://dba:@db.example.com:33000/demodb?ssl=true&ssl_ca=/etc/cubrid/ca.pem
+```
+
+| Option | Description |
+|:---|:---|
+| `ssl` | `true` requires TLS; any value other than `true`/`false`/`1`/`0` is an error |
+| `ssl_ca` | PEM file with the CA certificates to trust; without it, the public Web PKI roots |
+
+The certificate chain and host name are always verified, there is no option to
+skip it, and there is no fallback to plain TCP: credentials are sent only inside
+TLS. A broker with `SSL=ON` rejects plain clients (server error `-1103`).
+
+The certificate shipped with CUBRID is self-signed and has no subject
+alternative name, so it cannot be verified. Install your own as
+`$CUBRID/conf/cas_ssl_cert.crt` and `.key` (with a SAN matching the DSN host),
+set `SSL=ON` for the broker and restart it.
+
+Verified on CUBRID 11.4 with a broker that reuses the client socket (Linux).
+Brokers that redirect to another port, and other server versions, are untested.
+The feature adds `rustls` with the `ring` provider (building it needs a C
+compiler) and `webpki-roots`; it links no CUBRID library.
+
 ## Crate Overview
 
 | Crate | Status | Description |

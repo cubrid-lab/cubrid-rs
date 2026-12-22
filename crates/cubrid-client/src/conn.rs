@@ -16,7 +16,7 @@ use crate::Error;
 
 /// Low-level TCP connection to a CUBRID CAS broker.
 pub(crate) struct Connection {
-    stream: TcpStream,
+    stream: Transport,
     cas_info: [u8; SIZE_CAS_INFO],
     broken: bool,
     /// Budget for one request/response exchange; zero means unbounded.
@@ -50,9 +50,10 @@ fn remaining(deadline: Option<Instant>) -> std::io::Result<Option<Duration>> {
 }
 
 /// A socket whose every call is limited to the time left until `deadline`, so a
-/// peer that trickles bytes cannot extend an exchange beyond it.
-struct Bounded<'a> {
-    stream: &'a TcpStream,
+/// peer that trickles bytes cannot extend an exchange beyond it. TLS runs on top
+/// of it, so the limit also covers TLS records and the TLS handshake.
+pub(crate) struct Socket {
+    stream: TcpStream,
     deadline: Option<Instant>,
 }
 
@@ -65,14 +66,14 @@ fn normalize(err: std::io::Error) -> std::io::Error {
     }
 }
 
-impl Read for Bounded<'_> {
+impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.stream.set_read_timeout(remaining(self.deadline)?)?;
         self.stream.read(buf).map_err(normalize)
     }
 }
 
-impl Write for Bounded<'_> {
+impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.stream.set_write_timeout(remaining(self.deadline)?)?;
         self.stream.write(buf).map_err(normalize)
@@ -80,6 +81,51 @@ impl Write for Bounded<'_> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.stream.flush()
+    }
+}
+
+/// Plain TCP, or TLS over it.
+enum Transport {
+    Plain(Socket),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Socket>>),
+}
+
+impl Transport {
+    fn socket(&mut self) -> &mut Socket {
+        match self {
+            Transport::Plain(socket) => socket,
+            #[cfg(feature = "tls")]
+            Transport::Tls(tls) => &mut tls.sock,
+        }
+    }
+}
+
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Transport::Plain(socket) => socket.read(buf),
+            #[cfg(feature = "tls")]
+            Transport::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Transport::Plain(socket) => socket.write(buf),
+            #[cfg(feature = "tls")]
+            Transport::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Transport::Plain(socket) => socket.flush(),
+            #[cfg(feature = "tls")]
+            Transport::Tls(tls) => tls.flush(),
+        }
     }
 }
 
@@ -116,7 +162,7 @@ impl Connection {
         stream.set_nodelay(true)?;
 
         Ok(Connection {
-            stream,
+            stream: Transport::Plain(Socket { stream, deadline }),
             cas_info: [0u8; SIZE_CAS_INFO],
             broken: false,
             timeout,
@@ -129,11 +175,33 @@ impl Connection {
         self.deadline = None;
     }
 
-    fn bounded(&self, deadline: Option<Instant>) -> Bounded<'_> {
-        Bounded {
-            stream: &self.stream,
-            deadline,
+    /// The transport with every socket call limited by `deadline`.
+    fn bounded(&mut self, deadline: Option<Instant>) -> &mut Transport {
+        self.stream.socket().deadline = deadline;
+        &mut self.stream
+    }
+
+    /// Perform the TLS handshake on this socket, within the current deadline.
+    /// The certificate chain and server name are always verified.
+    #[cfg(feature = "tls")]
+    pub fn start_tls(
+        self,
+        config: std::sync::Arc<rustls::ClientConfig>,
+        name: rustls::pki_types::ServerName<'static>,
+    ) -> Result<Self, Error> {
+        let Transport::Plain(mut socket) = self.stream else {
+            return Err(Error::ConnectionClosed);
+        };
+        socket.deadline = self.deadline;
+        let mut session = rustls::ClientConnection::new(config, name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        while session.is_handshaking() {
+            session.complete_io(&mut socket)?;
         }
+        Ok(Connection {
+            stream: Transport::Tls(Box::new(rustls::StreamOwned::new(session, socket))),
+            ..self
+        })
     }
 
     /// Get current CAS info.
@@ -170,7 +238,7 @@ impl Connection {
 
     fn write_request(&mut self, data: &[u8]) -> Result<(), Error> {
         self.deadline = self.deadline.or_else(|| deadline_after(self.timeout));
-        let mut io = self.bounded(self.deadline);
+        let io = self.bounded(self.deadline);
         let result = io.write_all(data).and_then(|()| io.flush());
         // A partly written request leaves the stream unusable.
         self.broken |= result.is_err();
@@ -201,13 +269,13 @@ impl Connection {
     }
 
     fn read_frame(&mut self, deadline: Option<Instant>) -> Result<Vec<u8>, Error> {
-        let mut io = self.bounded(deadline);
+        let io = self.bounded(deadline);
         let mut len_buf = [0u8; 4];
         io.read_exact(&mut len_buf)?;
         let total_len = checked_frame_len(u32::from_be_bytes(len_buf))?;
 
         let mut data = Vec::with_capacity(total_len.min(FRAME_PREALLOC_LIMIT));
-        (&mut io).take(total_len as u64).read_to_end(&mut data)?;
+        (&mut *io).take(total_len as u64).read_to_end(&mut data)?;
         if data.len() != total_len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -227,11 +295,15 @@ impl Connection {
     }
 
     /// Write data and close the connection (best-effort).
-    pub fn write_and_close(self, data: &[u8]) -> Result<(), Error> {
-        let mut io = self.bounded(deadline_after(self.timeout));
+    pub fn write_and_close(mut self, data: &[u8]) -> Result<(), Error> {
+        let io = self.bounded(deadline_after(self.timeout));
         let _ = io.write_all(data);
         let _ = io.flush();
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        let _ = self
+            .stream
+            .socket()
+            .stream
+            .shutdown(std::net::Shutdown::Both);
         Ok(())
     }
 }

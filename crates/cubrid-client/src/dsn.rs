@@ -30,6 +30,13 @@ pub struct Dsn {
     /// kind `TimedOut`; the session is then retired and nothing is replayed.
     /// Raise it for statements that legitimately run longer.
     pub timeout: Duration,
+    /// Require TLS (`ssl=true`; default: false). The broker must run with
+    /// `SSL=ON` and the crate must be built with the `tls` feature. There is no
+    /// fallback to plain TCP and no way to skip certificate verification.
+    pub ssl: bool,
+    /// PEM file of the CA certificates to trust (`ssl_ca=/path/ca.pem`). When
+    /// unset, the public Web PKI roots are trusted.
+    pub ssl_ca: Option<String>,
 }
 
 impl Default for Dsn {
@@ -42,6 +49,8 @@ impl Default for Dsn {
             password: String::new(),
             auto_commit: true,
             timeout: Duration::from_secs(30),
+            ssl: false,
+            ssl_ca: None,
         }
     }
 }
@@ -162,12 +171,26 @@ impl Dsn {
                                     .map_err(|e| format!("invalid timeout: {e}"))?,
                             );
                         }
+                        "ssl" => {
+                            // A typo must not silently mean plain text.
+                            result.ssl = match val {
+                                "true" | "1" => true,
+                                "false" | "0" => false,
+                                _ => return Err(format!("invalid ssl value: {val}")),
+                            };
+                        }
+                        "ssl_ca" => {
+                            result.ssl_ca = Some(percent_decode(val, "ssl_ca")?);
+                        }
                         _ => {} // ignore unknown params
                     }
                 }
             }
         }
 
+        if result.ssl_ca.is_some() && !result.ssl {
+            return Err("ssl_ca requires ssl=true".to_string());
+        }
         Ok(result)
     }
 }

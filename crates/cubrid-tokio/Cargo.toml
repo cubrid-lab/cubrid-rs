@@ -16,3 +16,8 @@ cubrid-protocol = { path = "../cubrid-protocol" }
 cubrid-client = { path = "../cubrid-client" }
 tokio.workspace = true
 thiserror.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+
+[features]
+# TLS to brokers configured with SSL=ON.
+tls = ["cubrid-client/tls", "dep:tokio-rustls"]

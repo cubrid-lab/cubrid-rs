@@ -15,12 +15,16 @@ use crate::Error;
 
 /// Async TCP connection to a CUBRID CAS broker.
 pub(crate) struct AsyncConnection {
-    stream: TcpStream,
+    stream: Box<dyn Transport>,
     cas_info: [u8; SIZE_CAS_INFO],
     broken: bool,
     /// Budget for one request/response exchange; zero means unbounded.
     timeout: Duration,
 }
+
+/// Plain TCP, or TLS over it.
+trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync> Transport for T {}
 
 /// Run `future` within `timeout`; zero means unbounded.
 pub(crate) async fn bounded<T>(
@@ -45,10 +49,27 @@ impl AsyncConnection {
         stream.set_nodelay(true)?;
 
         Ok(AsyncConnection {
-            stream,
+            stream: Box::new(stream),
             cas_info: [0u8; SIZE_CAS_INFO],
             broken: false,
             timeout,
+        })
+    }
+
+    /// Perform the TLS handshake on this connection. The certificate chain and
+    /// server name are always verified. The caller bounds the time.
+    #[cfg(feature = "tls")]
+    pub async fn start_tls(
+        self,
+        config: std::sync::Arc<tokio_rustls::rustls::ClientConfig>,
+        name: tokio_rustls::rustls::pki_types::ServerName<'static>,
+    ) -> Result<Self, Error> {
+        let stream = tokio_rustls::TlsConnector::from(config)
+            .connect(name, self.stream)
+            .await?;
+        Ok(AsyncConnection {
+            stream: Box::new(stream),
+            ..self
         })
     }
 

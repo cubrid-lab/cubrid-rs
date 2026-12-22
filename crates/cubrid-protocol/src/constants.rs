@@ -3,6 +3,9 @@
 /// Broker handshake magic bytes: ASCII "CUBRK".
 pub const BROKER_MAGIC: &[u8; 5] = b"CUBRK";
 
+/// Handshake magic asking for TLS; a broker configured with `SSL=ON` requires it.
+pub const BROKER_MAGIC_SSL: &[u8; 5] = b"CUBRS";
+
 /// Client type identifier sent during broker handshake (JDBC-compatible).
 pub const CLIENT_TYPE_JDBC: u8 = 3;
 

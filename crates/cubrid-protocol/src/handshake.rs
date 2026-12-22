@@ -33,6 +33,15 @@ pub fn write_client_info_exchange() -> [u8; CLIENT_INFO_EXCHANGE_SIZE] {
     buf
 }
 
+/// [`write_client_info_exchange`] with the magic that requests TLS. The broker
+/// answers with the redirect port in clear text; the TLS handshake follows on
+/// the CAS socket, before OpenDatabase.
+pub fn write_ssl_client_info_exchange() -> [u8; CLIENT_INFO_EXCHANGE_SIZE] {
+    let mut buf = write_client_info_exchange();
+    buf[..5].copy_from_slice(BROKER_MAGIC_SSL);
+    buf
+}
+
 /// Parse the 4-byte broker handshake response to get the redirect port.
 ///
 /// Returns:
