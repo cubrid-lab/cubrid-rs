@@ -29,7 +29,7 @@
 //!
 //! // Prepared statements
 //! let mut stmt = client.prepare("SELECT id, name FROM t WHERE id > ?")?;
-//! let rows = stmt.query(&[Value::Int(0)])?;
+//! let rows = stmt.query_with(&mut client, &[Value::Int(0)])?;
 //! stmt.close(&mut client)?;
 //!
 //! client.close()?;
@@ -310,7 +310,7 @@ impl Client {
     /// # use cubrid_protocol::value::Value;
     /// # let mut client = Client::connect("cubrid://dba:@localhost:33000/demodb")?;
     /// let mut stmt = client.prepare("SELECT * FROM t WHERE id = ?")?;
-    /// let rows = stmt.query(&[Value::Int(1)])?;
+    /// let rows = stmt.query_with(&mut client, &[Value::Int(1)])?;
     /// stmt.close(&mut client)?;
     /// # Ok::<(), cubrid_client::Error>(())
     /// ```
@@ -568,9 +568,19 @@ impl Statement {
         Ok(affected)
     }
 
-    /// Query this prepared statement with the given parameters.
+    /// Deprecated: always fails. Pass the owning client to
+    /// [`Statement::query_with`] instead:
     ///
-    /// Returns all rows.
+    /// ```rust,no_run
+    /// # use cubrid_client::Client;
+    /// # use cubrid_protocol::value::Value;
+    /// # let mut client = Client::connect("cubrid://dba:@localhost:33000/demodb")?;
+    /// let mut stmt = client.prepare("SELECT * FROM t WHERE id = ?")?;
+    /// // before: stmt.query(&[Value::Int(1)])
+    /// let rows = stmt.query_with(&mut client, &[Value::Int(1)])?;
+    /// stmt.close(&mut client)?;
+    /// # Ok::<(), cubrid_client::Error>(())
+    /// ```
     #[deprecated(
         since = "0.1.0",
         note = "always fails: a statement does not own a connection; use `query_with(client, params)`"
