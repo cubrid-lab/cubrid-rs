@@ -13,6 +13,31 @@ use crate::value::Value;
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Smallest possible encoding of one column description.
+const MIN_COLUMN_BYTES: usize = 31;
+/// Encoded size of one result info.
+const RESULT_INFO_BYTES: usize = 21;
+/// Row index and OID, present in every row before its columns.
+const ROW_HEADER_BYTES: usize = SIZE_INT + SIZE_OID;
+
+/// Validate a server-supplied element count before anything is sized from it:
+/// it must be non-negative and the remaining bytes must be able to hold it.
+fn checked_count(
+    reader: &PacketReader<'_>,
+    count: i32,
+    min_item_bytes: usize,
+) -> Result<usize, ProtocolError> {
+    usize::try_from(count)
+        .ok()
+        .filter(|&n| n <= reader.remaining() / min_item_bytes)
+        .ok_or_else(|| {
+            ProtocolError::InvalidPacket(format!(
+                "element count {count} does not fit in {} bytes",
+                reader.remaining()
+            ))
+        })
+}
+
 /// Parse column metadata entries from the reader.
 ///
 /// Wire format per column:
@@ -37,7 +62,8 @@ pub fn parse_column_metadata(
     reader: &mut PacketReader<'_>,
     count: i32,
 ) -> Result<Vec<ColumnMetaData>, ProtocolError> {
-    let mut cols = Vec::with_capacity(count as usize);
+    let count = checked_count(reader, count, MIN_COLUMN_BYTES)?;
+    let mut cols = Vec::with_capacity(count);
     for _ in 0..count {
         let legacy_type = reader.parse_byte()?;
         let col_type = if legacy_type & 0x80 != 0 {
@@ -101,7 +127,8 @@ pub fn parse_result_infos(
     reader: &mut PacketReader<'_>,
     count: i32,
 ) -> Result<Vec<ResultInfo>, ProtocolError> {
-    let mut infos = Vec::with_capacity(count as usize);
+    let count = checked_count(reader, count, RESULT_INFO_BYTES)?;
+    let mut infos = Vec::with_capacity(count);
     for _ in 0..count {
         let stmt_type_byte = reader.parse_byte()?;
         let stmt_type = StatementType::from_u8(stmt_type_byte);
@@ -228,7 +255,9 @@ pub fn parse_row_data(
     stmt_type: StatementType,
 ) -> Result<Vec<Vec<Value>>, ProtocolError> {
     let is_call_type = stmt_type.is_call();
-    let mut rows = Vec::with_capacity(tuple_count as usize);
+    let min_row_bytes = ROW_HEADER_BYTES + SIZE_INT * columns.len();
+    let tuple_count = checked_count(reader, tuple_count, min_row_bytes)?;
+    let mut rows = Vec::with_capacity(tuple_count);
 
     for _ in 0..tuple_count {
         reader.parse_int()?; // row index
@@ -433,6 +462,12 @@ pub fn parse_fetch(
     }
 
     let tuple_count = reader.parse_int()?;
+    if tuple_count < 0 {
+        // A caller advances its cursor by this value.
+        return Err(ProtocolError::InvalidPacket(format!(
+            "negative tuple count {tuple_count} in FETCH reply"
+        )));
+    }
     let mut rows = Vec::new();
     if tuple_count > 0 && !columns.is_empty() {
         rows = parse_row_data(&mut reader, tuple_count, columns, stmt_type)?;
@@ -1386,5 +1421,23 @@ mod tests {
             }
             other => panic!("expected ServerError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hostile_counts_are_errors_not_allocations() {
+        for count in [-1, i32::MIN, i32::MAX] {
+            let data = [0u8; 8];
+            assert!(parse_column_metadata(&mut PacketReader::new(&data), count).is_err());
+            assert!(parse_result_infos(&mut PacketReader::new(&data), count).is_err());
+            let mut reader = PacketReader::new(&data);
+            assert!(parse_row_data(&mut reader, count, &[], StatementType::Select).is_err());
+        }
+    }
+
+    #[test]
+    fn a_negative_fetch_tuple_count_is_an_error() {
+        let mut data = vec![0u8; 8]; // CAS_INFO, response code 0
+        data.extend_from_slice(&(-1i32).to_be_bytes());
+        assert!(parse_fetch(&data, &[], StatementType::Select).is_err());
     }
 }
