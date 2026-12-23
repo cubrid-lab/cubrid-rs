@@ -231,7 +231,7 @@ test peers and diagnostic utilities that are in use are not temporary.
 | Files | `scripts/reconcile_historical_release_bodies.py`, its test, its step in `sync-release-notes.yml`, `docs/HISTORICAL_RELEASE_BODY_REPAIRS.md` |
 | Affects | GitHub Release bodies only; no crate or API |
 | Purpose | guarded, body-only correction of an already published release note |
-| Review event | the proposed v0.1.0 correction in `docs/RELEASE_PROVENANCE.md` is applied or declined (owner: repository maintainer) |
+| Review event | reviewed 2026-12-23 after the v0.1.0 correction: retained for later releases; next review if releases move to another process (owner: repository maintainer) |
 | Keep | the audit record and the released note sources |
 | Check first | `python3 -m unittest discover -s scripts`, and that the note quality lint does not import it |
 
