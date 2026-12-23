@@ -235,8 +235,10 @@ impl SyncPool {
     /// round trip per checkout of an idle connection.
     ///
     /// Only the pool's own health check is sent: no statement is ever replayed.
-    /// A connection that dies after the check still fails on first use. A peer
-    /// that never answers holds the checkout for up to the DSN `timeout`.
+    /// A connection that dies after the check still fails on first use. Each
+    /// ping of a peer that never answers waits up to the DSN `timeout`, and idle
+    /// connections are tried one after another, so a checkout can take that long
+    /// once per idle connection. The `get_timeout` deadline does not cover it.
     pub fn ping_idle_on_checkout(self) -> Self {
         self.inner.lock().unwrap().ping_idle = true;
         self
@@ -319,13 +321,14 @@ impl SyncPool {
             }
             // A round trip: drop the lock. The slot stays counted meanwhile.
             drop(inner);
-            let alive = client.ping().is_ok();
+            // A dead one is dropped here, outside the lock: closing writes too.
+            let answered = client.ping().is_ok().then_some(client);
             inner = self.inner.lock().unwrap();
             if inner.closed {
                 inner.release_slot();
                 return Err(Error::PoolClosed);
             }
-            if alive {
+            if let Some(client) = answered {
                 return Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)));
             }
             // Dead: discard it and try the next one, or connect.
@@ -571,8 +574,10 @@ impl AsyncPool {
     /// round trip per checkout of an idle connection.
     ///
     /// Only the pool's own health check is sent: no statement is ever replayed.
-    /// A connection that dies after the check still fails on first use. A peer
-    /// that never answers holds the checkout for up to the DSN `timeout`.
+    /// A connection that dies after the check still fails on first use. Each
+    /// ping of a peer that never answers waits up to the DSN `timeout`, and idle
+    /// connections are tried one after another, so a checkout can take that long
+    /// once per idle connection. The `get_timeout` deadline does not cover it.
     pub fn ping_idle_on_checkout(self) -> Self {
         lock_async(&self.inner).ping_idle = true;
         self
