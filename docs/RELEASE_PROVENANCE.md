@@ -7,7 +7,7 @@ GitHub Release body is changed only through the separately approved process in
 ## v0.1.0 (audited 2026-12-22)
 
 Tag `v0.1.0` is commit `e8495ce3f0a3e37f0a3b17947bf77916e14a7461`. The public body
-matched `docs/releases/v0.1.0.md` when last compared.
+matched `docs/releases/v0.1.0.md` when audited.
 
 | Claim | Finding |
 |:---|:---|
@@ -22,9 +22,11 @@ matched `docs/releases/v0.1.0.md` when last compared.
 The `0.1.0` entry in `CHANGELOG.md` also lists schema reflection; the tagged source
 has none.
 
-**Editorial verdict:** readable, but two statements should not be relied on.
+**Editorial verdict:** two statements in the original body could not be relied on.
 
-**Proposed correction (not applied):** replace the compatibility bullet with
-"Declares Rust 1.70; neither the minimum toolchain nor a CUBRID server version was
-verified for this tag. Crates were not published to crates.io.", and drop
-"configurable isolation, " from the first feature bullet.
+**Correction applied 2026-12-23** (maintainer approved; body only, #113): the
+compatibility bullet now states that neither the Rust minimum nor a server version
+was verified and that no crate was published, and "configurable isolation" was
+removed. Tag, title, dates and assets are unchanged. Public body SHA-256 before
+`9cac0211…`, after `2d2a1bdc…`. The findings above describe the original body.
+The `CHANGELOG.md` entry is unchanged.
