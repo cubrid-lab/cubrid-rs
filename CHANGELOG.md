@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 
 ### Fixed
+
+### Added
+- `TIMESTAMPTZ`, `TIMESTAMPLTZ`, `DATETIMETZ` and `DATETIMELTZ` values decode into
+  `Value::TimestampTz` / `Value::DatetimeTz` (#104). Exhaustive matches on `Value`
+  or `DataType` need the new variants.
 - `ColumnMetaData::is_nullable` reported the opposite of the schema (#105).
 - `query("GET TRANSACTION ISOLATION LEVEL")` returns the level instead of an empty
   result; other `GET` statements return an error. `StatementType` gains three

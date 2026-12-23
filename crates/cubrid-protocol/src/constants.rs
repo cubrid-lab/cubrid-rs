@@ -158,6 +158,14 @@ pub enum DataType {
     Clob = 24,
     /// Enumeration.
     Enum = 25,
+    /// Timestamp with a time zone.
+    TimestampTz = 29,
+    /// Timestamp in the session time zone.
+    TimestampLtz = 30,
+    /// Datetime with a time zone.
+    DatetimeTz = 31,
+    /// Datetime in the session time zone.
+    DatetimeLtz = 32,
 }
 
 impl DataType {
@@ -189,6 +197,10 @@ impl DataType {
             23 => Some(Self::Blob),
             24 => Some(Self::Clob),
             25 => Some(Self::Enum),
+            29 => Some(Self::TimestampTz),
+            30 => Some(Self::TimestampLtz),
+            31 => Some(Self::DatetimeTz),
+            32 => Some(Self::DatetimeLtz),
             _ => None,
         }
     }
@@ -197,6 +209,10 @@ impl DataType {
     pub fn type_name(self) -> &'static str {
         match self {
             Self::Null => "NULL",
+            Self::TimestampTz => "TIMESTAMPTZ",
+            Self::TimestampLtz => "TIMESTAMPLTZ",
+            Self::DatetimeTz => "DATETIMETZ",
+            Self::DatetimeLtz => "DATETIMELTZ",
             Self::Char => "CHAR",
             Self::String => "VARCHAR",
             Self::NChar => "NCHAR",

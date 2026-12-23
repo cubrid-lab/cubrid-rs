@@ -220,6 +220,8 @@ variants as the type of the same name.
 | `TIME` | `Time { hour, minute, second }` | |
 | `DATETIME` | `Datetime { ms, .. }` | |
 | `TIMESTAMP` | `Timestamp { .. }` | |
+| `TIMESTAMPTZ`, `TIMESTAMPLTZ` | `TimestampTz { zone, .. }` | wall-clock time in `zone` |
+| `DATETIMETZ`, `DATETIMELTZ` | `DatetimeTz { zone, .. }` | bound as text |
 | `BIT`, `VARBIT` | `Bytes` | |
 | `BLOB`, `CLOB` | `Bytes` | the raw value as received; no LOB API |
 | `SET`, `MULTISET`, `SEQUENCE`, `OBJECT` | `Bytes` | undecoded wire bytes |

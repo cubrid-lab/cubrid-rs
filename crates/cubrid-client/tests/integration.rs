@@ -1541,3 +1541,50 @@ fn test_column_nullability_matches_the_schema() {
     statement.close(&mut client).unwrap();
     client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
 }
+
+// Expected texts are what `csql` shows for the same literals (#104).
+#[test]
+#[ignore]
+fn test_zoned_datetime_types_decode_and_bind() {
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    client.execute("SET TIME ZONE '+09:00'", &[]).unwrap();
+    let result = client
+        .query(
+            "SELECT TIMESTAMPTZ'2026-12-22 09:30:00 +09:00', \
+             TIMESTAMPLTZ'2026-12-22 09:30:00', \
+             DATETIMETZ'2026-12-22 09:30:00.123 -05:00', \
+             DATETIMELTZ'2026-12-22 09:30:00.123'",
+            &[],
+        )
+        .unwrap();
+    let text: Vec<String> = result.rows[0].iter().map(ToString::to_string).collect();
+    assert_eq!(
+        text,
+        [
+            "2026-12-22 09:30:00 +09:00",
+            "2026-12-22 09:30:00 +09:00",
+            "2026-12-22 09:30:00.123 -05:00",
+            "2026-12-22 09:30:00.123 +09:00",
+        ]
+    );
+
+    let table = "rs_zoned_104";
+    client
+        .execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
+        .unwrap();
+    client
+        .execute(
+            &format!("CREATE TABLE {table} (a TIMESTAMPTZ, b DATETIMETZ)"),
+            &[],
+        )
+        .unwrap();
+    let values = [result.rows[0][0].clone(), result.rows[0][2].clone()];
+    client
+        .execute(&format!("INSERT INTO {table} VALUES (?, ?)"), &values)
+        .unwrap();
+    let stored = client
+        .query(&format!("SELECT a, b FROM {table}"), &[])
+        .unwrap();
+    assert_eq!(stored.rows, [values.to_vec()]);
+    client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
+}

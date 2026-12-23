@@ -234,6 +234,11 @@ fn encode_one_param(w: &mut PacketWriter, value: &Value) {
                 w.write_short(*v);
             }
         }
+        // Sent as text, which the server converts to the column's zoned type.
+        zoned @ (Value::TimestampTz { .. } | Value::DatetimeTz { .. }) => {
+            w.add_byte(DataType::String as u8);
+            w.write_null_term_string(&zoned.to_string());
+        }
     }
 }
 

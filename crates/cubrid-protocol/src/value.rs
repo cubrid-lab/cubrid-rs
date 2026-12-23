@@ -80,6 +80,44 @@ pub enum Value {
         /// Millisecond component (0–999).
         ms: i16,
     },
+    /// `TIMESTAMPTZ` or `TIMESTAMPLTZ` value.
+    TimestampTz {
+        /// Year component.
+        year: i16,
+        /// Month component (1–12).
+        month: i16,
+        /// Day component (1–31).
+        day: i16,
+        /// Hour component (0–23).
+        hour: i16,
+        /// Minute component (0–59).
+        minute: i16,
+        /// Second component (0–59).
+        second: i16,
+        /// Zone as the server reports it, e.g. `+09:00` or `Asia/Seoul KST`.
+        /// The fields above are the wall-clock time in this zone.
+        zone: String,
+    },
+    /// `DATETIMETZ` or `DATETIMELTZ` value.
+    DatetimeTz {
+        /// Year component.
+        year: i16,
+        /// Month component (1–12).
+        month: i16,
+        /// Day component (1–31).
+        day: i16,
+        /// Hour component (0–23).
+        hour: i16,
+        /// Minute component (0–59).
+        minute: i16,
+        /// Second component (0–59).
+        second: i16,
+        /// Millisecond component (0–999).
+        ms: i16,
+        /// Zone as the server reports it, e.g. `+09:00` or `Asia/Seoul KST`.
+        /// The fields above are the wall-clock time in this zone.
+        zone: String,
+    },
 }
 
 impl Value {
@@ -165,6 +203,31 @@ impl fmt::Display for Value {
             } => write!(
                 f,
                 "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{ms:03}"
+            ),
+            Self::TimestampTz {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                zone,
+            } => write!(
+                f,
+                "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {zone}"
+            ),
+            Self::DatetimeTz {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                ms,
+                zone,
+            } => write!(
+                f,
+                "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{ms:03} {zone}"
             ),
         }
     }
