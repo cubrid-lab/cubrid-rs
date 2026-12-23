@@ -565,21 +565,32 @@ impl AsyncPool {
     ///
     /// Cancel-safe: a dropped future leaves the line and holds no capacity.
     pub async fn get_timeout(&self, timeout: Duration) -> Result<AsyncPooledConnection, Error> {
-        let waiter = {
+        // Check and claim under one lock: releasing it in between would let
+        // another caller take the slot and fail this one without waiting.
+        let arrival = {
             let mut inner = lock_async(&self.inner);
-            if inner.closed || (inner.waiters.is_empty() && inner.has_capacity()) {
-                None
+            if inner.closed {
+                return Err(Error::PoolClosed);
+            }
+            if inner.waiters.is_empty() && inner.has_capacity() {
+                inner.active_count += 1;
+                Err(match inner.idle.pop_front() {
+                    Some(client) => Ok(AsyncPooledConnection::new(client, Arc::clone(&self.inner))),
+                    None => Err(inner.config.dsn.clone()),
+                })
             } else {
                 let notify = Arc::new(Notify::new());
                 inner.waiters.push_back(Arc::clone(&notify));
-                Some(Waiter {
+                Ok(Waiter {
                     pool: Arc::clone(&self.inner),
                     notify,
                 })
             }
         };
-        let Some(waiter) = waiter else {
-            return self.get().await;
+        let waiter = match arrival {
+            Ok(waiter) => waiter,
+            Err(Ok(lease)) => return Ok(lease),
+            Err(Err(dsn)) => return self.connect(dsn).await,
         };
 
         let turn = async {
@@ -1255,5 +1266,35 @@ mod tests {
         until_async(|| lock_async(&pool.inner).waiters.len() == 1).await;
         pool.close().await;
         assert!(matches!(third.await.unwrap(), Err(Error::PoolClosed)));
+    }
+
+    // Two callers racing for the only slot: the loser must wait, not fail at
+    // once. The server accepts TCP and never answers, so the winner keeps it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn async_get_timeout_waits_when_it_loses_the_race_for_a_slot() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = PoolConfig::new(&format!("cubrid://dba:@127.0.0.1:{port}/testdb"))
+            .max_size(1)
+            .min_idle(0);
+        for _ in 0..200 {
+            let pool = Arc::new(AsyncPool::new(config.clone()).await.unwrap());
+            let start = Arc::new(tokio::sync::Barrier::new(2));
+            let callers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (pool, start) = (Arc::clone(&pool), Arc::clone(&start));
+                    tokio::spawn(async move {
+                        start.wait().await;
+                        pool.get_timeout(Duration::from_secs(10)).await.map(|_| ())
+                    })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(callers.iter().all(|caller| !caller.is_finished()));
+            for caller in callers {
+                caller.abort();
+                let _ = caller.await;
+            }
+        }
     }
 }
