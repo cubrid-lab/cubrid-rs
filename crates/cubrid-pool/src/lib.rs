@@ -84,7 +84,7 @@ pub enum Error {
 }
 
 /// Configuration for the connection pool.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PoolConfig {
     /// DSN string for CUBRID connection.
     pub dsn: String,
@@ -92,6 +92,20 @@ pub struct PoolConfig {
     pub max_size: usize,
     /// Minimum number of idle connections to maintain.
     pub min_idle: usize,
+}
+
+// The DSN holds the password: show it parsed (which redacts it) or not at all.
+impl std::fmt::Debug for PoolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("PoolConfig");
+        match cubrid_client::Dsn::parse(&self.dsn) {
+            Ok(dsn) => out.field("dsn", &dsn),
+            Err(_) => out.field("dsn", &"<invalid DSN>"),
+        };
+        out.field("max_size", &self.max_size)
+            .field("min_idle", &self.min_idle)
+            .finish()
+    }
 }
 
 impl PoolConfig {
@@ -898,5 +912,16 @@ mod tests {
         assert!(matches!(getter.join().unwrap(), Err(Error::PoolClosed)));
         assert_eq!(pool.status().active_count, 0);
         broker.join().unwrap();
+    }
+
+    #[test]
+    fn debug_output_of_the_config_redacts_the_password() {
+        for dsn in [
+            "cubrid://u:s3cret@127.0.0.1:33000/db",
+            "cubrdi://u:s3cret@127.0.0.1:33000/db",
+        ] {
+            let text = format!("{:?}", PoolConfig::new(dsn));
+            assert!(!text.contains("s3cret"), "{text}");
+        }
     }
 }

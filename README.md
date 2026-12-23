@@ -148,6 +148,9 @@ Query options (`?key=value&...`):
 | `autocommit` | `true` | Auto-commit mode |
 | `timeout` | `30` | Seconds; `0` is unbounded |
 
+Unknown options are errors. Booleans accept `true`, `1`, `yes`, `false`, `0` and `no`.
+Percent-encode `?`, `/`, `@` and `:` in credentials. `Debug` output redacts the password.
+
 `timeout` is a total deadline for connect plus handshake, and separately for each
 request/response exchange (execute, each fetch, commit, rollback, cleanup), so a
 query that fetches several batches may take longer overall. It expires as
