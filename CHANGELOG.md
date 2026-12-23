@@ -54,7 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [0.1.0] - 2026-03-16
 
-Source tag only (not on crates.io). Some entries below overstate the tag; see
+Source tag only (not on crates.io). This entry was corrected after release; see
 [docs/RELEASE_PROVENANCE.md](docs/RELEASE_PROVENANCE.md).
 
 ### Added
@@ -62,5 +62,4 @@ Source tag only (not on crates.io). Some entries below overstate the tag; see
 - Pure Rust async CUBRID database driver
 - Connection management and query execution
 - Type mapping for CUBRID data types
-- Schema reflection support
 - Comprehensive test suite
