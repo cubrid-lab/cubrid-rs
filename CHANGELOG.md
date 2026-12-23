@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   password (#106).
 
 ### Added
+- `SyncPool::get_timeout` and `AsyncPool::get_timeout` wait for a lease, in arrival
+  order, up to a deadline; `get` still fails at once (#96).
 - Opt-in TLS (`tls` cargo feature; DSN `ssl=true`, `ssl_ca=...`) for brokers with
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 

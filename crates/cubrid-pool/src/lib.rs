@@ -52,7 +52,10 @@
 
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 use thiserror::Error;
 
@@ -165,6 +168,30 @@ struct SyncPoolInner {
     idle: VecDeque<cubrid_client::Client>,
     active_count: usize,
     closed: bool,
+    /// Tickets of callers blocked in `get_timeout`, oldest first. Only the
+    /// front one may take capacity, and `get` takes none while any wait.
+    waiters: VecDeque<u64>,
+    next_ticket: u64,
+    /// Signalled when capacity or the front of `waiters` changes.
+    changed: Arc<Condvar>,
+}
+
+impl SyncPoolInner {
+    fn has_capacity(&self) -> bool {
+        !self.idle.is_empty() || self.active_count < self.config.max_size
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::PoolExhausted {
+            max: self.config.max_size,
+        }
+    }
+
+    /// Give back the slot of a lease or of a connection attempt.
+    fn release_slot(&mut self) {
+        self.active_count -= 1;
+        self.changed.notify_all();
+    }
 }
 
 /// A synchronous connection pool for `cubrid_client::Client`.
@@ -193,6 +220,9 @@ impl SyncPool {
                 idle,
                 active_count: 0,
                 closed: false,
+                waiters: VecDeque::new(),
+                next_ticket: 0,
+                changed: Arc::new(Condvar::new()),
             })),
         })
     }
@@ -201,22 +231,79 @@ impl SyncPool {
     ///
     /// If an idle connection is available, it is returned.
     /// If the pool hasn't reached `max_size`, a new connection is created.
-    /// Otherwise, returns `Error::PoolExhausted`.
+    /// Otherwise, returns `Error::PoolExhausted` without waiting. It also does
+    /// so while callers of [`get_timeout`](Self::get_timeout) are waiting, so
+    /// that it cannot overtake them.
     pub fn get(&self) -> Result<SyncPooledConnection, Error> {
+        let inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(Error::PoolClosed);
+        }
+        if !inner.waiters.is_empty() || !inner.has_capacity() {
+            return Err(inner.exhausted());
+        }
+        self.take(inner)
+    }
+
+    /// Like [`get`](Self::get), but wait up to `timeout` for a lease to be
+    /// returned instead of failing at once.
+    ///
+    /// Waiting callers are served in the order they started to wait. The
+    /// timeout bounds the wait for capacity only, not the time to open a new
+    /// connection. Returns `Error::PoolExhausted` when it expires and
+    /// `Error::PoolClosed` if the pool is closed while waiting.
+    pub fn get_timeout(&self, timeout: Duration) -> Result<SyncPooledConnection, Error> {
+        let deadline = Instant::now().checked_add(timeout);
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(Error::PoolClosed);
         }
+        if inner.waiters.is_empty() && inner.has_capacity() {
+            return self.take(inner);
+        }
 
+        let ticket = inner.next_ticket;
+        inner.next_ticket += 1;
+        inner.waiters.push_back(ticket);
+        let changed = Arc::clone(&inner.changed);
+        let outcome = loop {
+            if inner.closed {
+                break Err(Error::PoolClosed);
+            }
+            // Checked before claiming: capacity that frees up late is not ours.
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break Err(inner.exhausted());
+            }
+            if inner.waiters.front() == Some(&ticket) && inner.has_capacity() {
+                break Ok(());
+            }
+            // A deadline too far to represent means waiting without one.
+            let Some(deadline) = deadline else {
+                inner = changed.wait(inner).unwrap();
+                continue;
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            inner = changed.wait_timeout(inner, left).unwrap().0;
+        };
+        inner.waiters.retain(|&waiting| waiting != ticket);
+        changed.notify_all();
+        outcome?;
+        self.take(inner)
+    }
+
+    /// Lease an idle connection or open a new one. The caller has checked that
+    /// the pool is open and has capacity.
+    fn take(
+        &self,
+        mut inner: MutexGuard<'_, SyncPoolInner>,
+    ) -> Result<SyncPooledConnection, Error> {
         // Try to get an idle connection
         if let Some(client) = inner.idle.pop_front() {
             inner.active_count += 1;
             return Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)));
         }
 
-        // Create a new connection if under max
-        let total = inner.active_count + inner.idle.len();
-        if total < inner.config.max_size {
+        {
             let dsn = inner.config.dsn.clone();
             inner.active_count += 1;
             // Drop lock before connecting
@@ -229,18 +316,14 @@ impl SyncPool {
                     Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)))
                 }
                 Ok(_) => {
-                    inner.active_count -= 1;
+                    inner.release_slot();
                     Err(Error::PoolClosed)
                 }
                 Err(e) => {
-                    inner.active_count -= 1;
+                    inner.release_slot();
                     Err(e.into())
                 }
             }
-        } else {
-            Err(Error::PoolExhausted {
-                max: inner.config.max_size,
-            })
         }
     }
 
@@ -259,6 +342,7 @@ impl SyncPool {
     pub fn close(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.closed = true;
+        inner.changed.notify_all();
         for mut client in inner.idle.drain(..) {
             let _ = client.close();
         }
@@ -307,7 +391,7 @@ impl Drop for SyncPooledConnection {
             client.set_auto_commit(self.baseline_auto_commit);
             let clean = !client.in_transaction() || client.rollback().is_ok();
             let mut inner = self.pool.lock().unwrap();
-            inner.active_count -= 1;
+            inner.release_slot();
             if !inner.closed && clean && !client.is_closed() {
                 inner.idle.push_back(client);
             } else {
@@ -325,6 +409,46 @@ struct AsyncPoolInner {
     idle: VecDeque<cubrid_tokio::Client>,
     active_count: usize,
     closed: bool,
+    /// Callers waiting in `get_timeout`, oldest first. Only the front one may
+    /// take capacity, and `get` takes none while any wait.
+    waiters: VecDeque<Arc<Notify>>,
+}
+
+impl AsyncPoolInner {
+    fn has_capacity(&self) -> bool {
+        !self.idle.is_empty() || self.active_count < self.config.max_size
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::PoolExhausted {
+            max: self.config.max_size,
+        }
+    }
+
+    /// Wake the longest-waiting caller. `notify_one` keeps a permit if it is
+    /// not yet awaiting, so the wake-up cannot be lost.
+    fn wake_front(&self) {
+        if let Some(front) = self.waiters.front() {
+            front.notify_one();
+        }
+    }
+}
+
+/// A place in the waiting line. Dropping it, also when a `get_timeout()` future
+/// is cancelled, leaves the line and lets the next caller look for capacity.
+struct Waiter {
+    pool: Arc<Mutex<AsyncPoolInner>>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        let mut inner = lock_async(&self.pool);
+        inner
+            .waiters
+            .retain(|other| !Arc::ptr_eq(other, &self.notify));
+        inner.wake_front();
+    }
 }
 
 /// Lock the pool state. The guard is never held across an `.await`, so a plain
@@ -340,27 +464,30 @@ fn lock_async(inner: &Mutex<AsyncPoolInner>) -> MutexGuard<'_, AsyncPoolInner> {
 /// Dropping it releases the reservation, so a `get()` future that is cancelled
 /// while it connects gives its slot back exactly once.
 struct Reservation {
-    pool: Arc<Mutex<AsyncPoolInner>>,
+    /// `None` once a lease has taken over the slot.
+    pool: Option<Arc<Mutex<AsyncPoolInner>>>,
 }
 
 impl Reservation {
     /// Turn the reservation into a lease, which now owns the slot.
-    fn into_lease(self, client: cubrid_tokio::Client) -> AsyncPooledConnection {
-        let pool = Arc::clone(&self.pool);
-        std::mem::forget(self);
+    fn into_lease(mut self, client: cubrid_tokio::Client) -> AsyncPooledConnection {
+        let pool = self.pool.take().expect("reservation used once");
         AsyncPooledConnection::new(client, pool)
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        release_slot(&mut lock_async(&self.pool));
+        if let Some(pool) = &self.pool {
+            release_slot(&mut lock_async(pool));
+        }
     }
 }
 
 fn release_slot(inner: &mut AsyncPoolInner) {
     debug_assert!(inner.active_count > 0, "pool slot released twice");
     inner.active_count = inner.active_count.saturating_sub(1);
+    inner.wake_front();
 }
 
 /// An async connection pool for `cubrid_tokio::Client`.
@@ -391,6 +518,7 @@ impl AsyncPool {
                 idle,
                 active_count: 0,
                 closed: false,
+                waiters: VecDeque::new(),
             })),
         })
     }
@@ -399,7 +527,9 @@ impl AsyncPool {
     ///
     /// If an idle connection is available, it is returned.
     /// If the pool hasn't reached `max_size`, a new connection is created.
-    /// Otherwise, returns `Error::PoolExhausted`.
+    /// Otherwise, returns `Error::PoolExhausted` without waiting. It also does
+    /// so while callers of [`get_timeout`](Self::get_timeout) are waiting, so
+    /// that it cannot overtake them.
     ///
     /// Cancel-safe: if the returned future is dropped while it is connecting,
     /// its reserved slot is released. If the pool is closed while connecting,
@@ -410,6 +540,9 @@ impl AsyncPool {
             if inner.closed {
                 return Err(Error::PoolClosed);
             }
+            if !inner.waiters.is_empty() || !inner.has_capacity() {
+                return Err(inner.exhausted());
+            }
 
             // Try to get an idle connection
             if let Some(client) = inner.idle.pop_front() {
@@ -417,18 +550,97 @@ impl AsyncPool {
                 return Ok(AsyncPooledConnection::new(client, Arc::clone(&self.inner)));
             }
 
-            // Reserve a slot for a new connection if under max
-            let total = inner.active_count + inner.idle.len();
-            if total >= inner.config.max_size {
-                return Err(Error::PoolExhausted {
-                    max: inner.config.max_size,
-                });
-            }
+            // Reserve a slot for a new connection
             inner.active_count += 1;
             inner.config.dsn.clone()
         };
+        self.connect(dsn).await
+    }
+
+    /// Like [`get`](Self::get), but wait up to `timeout` for a lease to be
+    /// returned instead of failing at once.
+    ///
+    /// Waiting callers are served in the order they started to wait. The
+    /// timeout bounds the wait for capacity only, not the time to open a new
+    /// connection. Returns `Error::PoolExhausted` when it expires and
+    /// `Error::PoolClosed` if the pool is closed while waiting. Needs a Tokio
+    /// runtime with the time driver enabled.
+    ///
+    /// Cancel-safe: a dropped future leaves the line and holds no capacity.
+    pub async fn get_timeout(&self, timeout: Duration) -> Result<AsyncPooledConnection, Error> {
+        // Check and claim under one lock: releasing it in between would let
+        // another caller take the slot and fail this one without waiting.
+        let arrival = {
+            let mut inner = lock_async(&self.inner);
+            if inner.closed {
+                return Err(Error::PoolClosed);
+            }
+            if inner.waiters.is_empty() && inner.has_capacity() {
+                inner.active_count += 1;
+                Err(match inner.idle.pop_front() {
+                    Some(client) => Ok(AsyncPooledConnection::new(client, Arc::clone(&self.inner))),
+                    None => Err(inner.config.dsn.clone()),
+                })
+            } else {
+                let notify = Arc::new(Notify::new());
+                inner.waiters.push_back(Arc::clone(&notify));
+                Ok(Waiter {
+                    pool: Arc::clone(&self.inner),
+                    notify,
+                })
+            }
+        };
+        let waiter = match arrival {
+            Ok(waiter) => waiter,
+            Err(Ok(lease)) => return Ok(lease),
+            Err(Err(dsn)) => return self.connect(dsn).await,
+        };
+
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
+        let turn = async {
+            loop {
+                {
+                    let mut inner = lock_async(&self.inner);
+                    if inner.closed {
+                        return Err(Error::PoolClosed);
+                    }
+                    // `timeout` polls this before its timer, so check here too.
+                    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                        return Err(inner.exhausted());
+                    }
+                    let first = inner
+                        .waiters
+                        .front()
+                        .is_some_and(|front| Arc::ptr_eq(front, &waiter.notify));
+                    if first && inner.has_capacity() {
+                        // Claim the slot before leaving the line.
+                        inner.active_count += 1;
+                        return Ok(match inner.idle.pop_front() {
+                            Some(client) => {
+                                Ok(AsyncPooledConnection::new(client, Arc::clone(&self.inner)))
+                            }
+                            None => Err(inner.config.dsn.clone()),
+                        });
+                    }
+                }
+                waiter.notify.notified().await;
+            }
+        };
+        let claimed = match tokio::time::timeout(timeout, turn).await {
+            Ok(claimed) => claimed?,
+            Err(_) => return Err(lock_async(&self.inner).exhausted()),
+        };
+        drop(waiter);
+        match claimed {
+            Ok(lease) => Ok(lease),
+            Err(dsn) => self.connect(dsn).await,
+        }
+    }
+
+    /// Open a connection for a slot the caller has already counted.
+    async fn connect(&self, dsn: String) -> Result<AsyncPooledConnection, Error> {
         let reservation = Reservation {
-            pool: Arc::clone(&self.inner),
+            pool: Some(Arc::clone(&self.inner)),
         };
 
         let client = cubrid_tokio::Client::connect(&dsn).await?;
@@ -455,6 +667,9 @@ impl AsyncPool {
         let idle: Vec<_> = {
             let mut inner = lock_async(&self.inner);
             inner.closed = true;
+            for waiter in &inner.waiters {
+                waiter.notify_one();
+            }
             inner.idle.drain(..).collect()
         };
         for mut client in idle {
@@ -923,5 +1138,244 @@ mod tests {
             let text = format!("{:?}", PoolConfig::new(dsn));
             assert!(!text.contains("s3cret"), "{text}");
         }
+    }
+
+    // A server that accepts TCP and never answers keeps a connect pending; a
+    // closed port fails it at once. Neither needs CUBRID.
+    fn refused_dsn() -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        format!("cubrid://dba:@127.0.0.1:{port}/testdb")
+    }
+
+    /// Pools of size one whose only slot is marked as leased.
+    fn full_pools() -> (SyncPool, AsyncPool) {
+        let config = PoolConfig::new(&refused_dsn()).max_size(1).min_idle(0);
+        let sync = SyncPool::new(config.clone()).unwrap();
+        sync.inner.lock().unwrap().active_count = 1;
+        let pool = AsyncPool {
+            inner: Arc::new(Mutex::new(AsyncPoolInner {
+                config,
+                idle: VecDeque::new(),
+                active_count: 1,
+                closed: false,
+                waiters: VecDeque::new(),
+            })),
+        };
+        (sync, pool)
+    }
+
+    fn until(ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "condition never became true");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    async fn until_async(ready: impl Fn() -> bool) {
+        for _ in 0..5000 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("condition never became true");
+    }
+
+    #[test]
+    fn sync_get_timeout_expires_and_leaves_the_line() {
+        let (pool, _) = full_pools();
+        let started = Instant::now();
+        let outcome = pool.get_timeout(Duration::from_millis(30));
+        assert!(matches!(outcome, Err(Error::PoolExhausted { max: 1 })));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(pool.inner.lock().unwrap().waiters.is_empty());
+    }
+
+    /// A pool of size one, marked as leased, whose connects stay pending until
+    /// the returned listener accepts and drops them.
+    fn held_config() -> (std::net::TcpListener, PoolConfig) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dsn = format!("cubrid://dba:@127.0.0.1:{port}/testdb");
+        (listener, PoolConfig::new(&dsn).max_size(1).min_idle(0))
+    }
+
+    #[test]
+    fn sync_waiters_are_served_in_order_and_get_does_not_overtake() {
+        let (listener, config) = held_config();
+        let pool = SyncPool::new(config).unwrap();
+        pool.inner.lock().unwrap().active_count = 1;
+        let line = || pool.inner.lock().unwrap().waiters.clone();
+        std::thread::scope(|scope| {
+            for id in 0..3 {
+                let pool = &pool;
+                scope.spawn(move || {
+                    let outcome = pool.get_timeout(Duration::from_secs(5));
+                    assert!(matches!(outcome, Err(Error::Client(_))));
+                });
+                until(|| line().len() == id + 1);
+            }
+            assert!(matches!(pool.get(), Err(Error::PoolExhausted { .. })));
+            pool.inner.lock().unwrap().release_slot();
+            // Tickets were handed out in start order; each failed connect
+            // passes the slot to the next one.
+            for left in [vec![1, 2], vec![2], vec![]] {
+                until(|| line().len() == left.len());
+                assert_eq!(line(), left);
+                drop(listener.accept().unwrap());
+            }
+        });
+        assert_eq!(pool.status().active_count, 0);
+    }
+
+    #[test]
+    fn sync_close_wakes_waiters() {
+        let (pool, _) = full_pools();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| pool.get_timeout(Duration::from_secs(5)));
+            until(|| pool.inner.lock().unwrap().waiters.len() == 1);
+            pool.close();
+            assert!(matches!(waiting.join().unwrap(), Err(Error::PoolClosed)));
+        });
+    }
+
+    #[tokio::test]
+    async fn async_get_timeout_expires_and_cancellation_leaves_the_line() {
+        let (_, pool) = full_pools();
+        let pool = Arc::new(pool);
+        let outcome = pool.get_timeout(Duration::from_millis(30)).await;
+        assert!(matches!(outcome, Err(Error::PoolExhausted { max: 1 })));
+
+        let waiting = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.get_timeout(Duration::from_secs(5)).await.map(|_| ()) }
+        });
+        until_async(|| lock_async(&pool.inner).waiters.len() == 1).await;
+        assert!(matches!(pool.get().await, Err(Error::PoolExhausted { .. })));
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        let inner = lock_async(&pool.inner);
+        assert!(inner.waiters.is_empty());
+        assert_eq!(inner.active_count, 1);
+    }
+
+    #[tokio::test]
+    async fn async_release_passes_down_the_line_and_close_wakes_waiters() {
+        let (_, pool) = full_pools();
+        let pool = Arc::new(pool);
+        let spawn_waiter = || {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get_timeout(Duration::from_secs(5)).await.map(|_| ()) })
+        };
+        let first = spawn_waiter();
+        until_async(|| lock_async(&pool.inner).waiters.len() == 1).await;
+        let second = spawn_waiter();
+        until_async(|| lock_async(&pool.inner).waiters.len() == 2).await;
+
+        // One released slot reaches both: the first fails to connect to the
+        // closed port and hands the slot on.
+        release_slot(&mut lock_async(&pool.inner));
+        assert!(matches!(first.await.unwrap(), Err(Error::AsyncClient(_))));
+        assert!(matches!(second.await.unwrap(), Err(Error::AsyncClient(_))));
+        assert_eq!(lock_async(&pool.inner).active_count, 0);
+
+        lock_async(&pool.inner).active_count = 1;
+        let third = spawn_waiter();
+        until_async(|| lock_async(&pool.inner).waiters.len() == 1).await;
+        pool.close().await;
+        assert!(matches!(third.await.unwrap(), Err(Error::PoolClosed)));
+    }
+
+    // Two callers racing for the only slot: the loser must wait, not fail at
+    // once. The server accepts TCP and never answers, so the winner keeps it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn async_get_timeout_waits_when_it_loses_the_race_for_a_slot() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = PoolConfig::new(&format!("cubrid://dba:@127.0.0.1:{port}/testdb"))
+            .max_size(1)
+            .min_idle(0);
+        for _ in 0..200 {
+            let pool = Arc::new(AsyncPool::new(config.clone()).await.unwrap());
+            let start = Arc::new(tokio::sync::Barrier::new(2));
+            let callers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (pool, start) = (Arc::clone(&pool), Arc::clone(&start));
+                    tokio::spawn(async move {
+                        start.wait().await;
+                        pool.get_timeout(Duration::from_secs(10)).await.map(|_| ())
+                    })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(callers.iter().all(|caller| !caller.is_finished()));
+            for caller in callers {
+                caller.abort();
+                let _ = caller.await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn async_waiters_claim_capacity_in_arrival_order() {
+        let (_listener, config) = held_config();
+        let pool = Arc::new(AsyncPool::new(config).await.unwrap());
+        lock_async(&pool.inner).active_count = 1;
+        let spawn_waiter = || {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get_timeout(Duration::from_secs(5)).await.map(|_| ()) })
+        };
+        let first = spawn_waiter();
+        until_async(|| lock_async(&pool.inner).waiters.len() == 1).await;
+        let _second = spawn_waiter();
+        until_async(|| lock_async(&pool.inner).waiters.len() == 2).await;
+        let second_place = Arc::clone(&lock_async(&pool.inner).waiters[1]);
+
+        release_slot(&mut lock_async(&pool.inner));
+        until_async(|| lock_async(&pool.inner).waiters.len() == 1).await;
+        assert!(Arc::ptr_eq(
+            &lock_async(&pool.inner).waiters[0],
+            &second_place
+        ));
+        assert!(!first.is_finished(), "the first caller is connecting");
+    }
+
+    // Capacity that frees up after the deadline must not be claimed.
+    #[tokio::test]
+    async fn async_expired_waiter_does_not_claim_late_capacity() {
+        let (_, pool) = full_pools();
+        let pool = Arc::new(pool);
+        let waiting = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.get_timeout(Duration::from_millis(20))
+                    .await
+                    .map(|_| ())
+            }
+        });
+        until_async(|| lock_async(&pool.inner).waiters.len() == 1).await;
+        // Block the only runtime thread past the deadline, then free the slot.
+        std::thread::sleep(Duration::from_millis(40));
+        release_slot(&mut lock_async(&pool.inner));
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Err(Error::PoolExhausted { .. })
+        ));
+    }
+
+    // A lease from a new connection must not keep the pool state alive for ever.
+    #[test]
+    fn reservation_gives_up_its_pool_reference() {
+        let (_, pool) = full_pools();
+        let reservation = Reservation {
+            pool: Some(Arc::clone(&pool.inner)),
+        };
+        drop(reservation);
+        assert_eq!(Arc::strong_count(&pool.inner), 1);
     }
 }

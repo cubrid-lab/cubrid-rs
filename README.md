@@ -110,6 +110,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+When the pool is at `max_size`, `get` fails at once with `PoolExhausted`. Use
+`get_timeout(duration)` to wait for a returned connection instead; waiting callers
+are served in arrival order.
+
 ## Prepared statements
 
 | Call (sync and Tokio) | Binding | Notes |
