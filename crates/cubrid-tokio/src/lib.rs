@@ -333,11 +333,46 @@ impl Client {
             self.close_query_handle(query_handle).await;
         }
 
+        if let Some(result) = self.get_statement_result(stmt_type).await? {
+            return Ok(result);
+        }
+
         Ok(QueryResult {
             columns,
             rows: all_rows,
             total_count,
         })
+    }
+
+    /// CAS returns no value for `GET ...` statements. The isolation level is
+    /// read as a database parameter; the others are reported as unsupported
+    /// rather than as an empty result.
+    async fn get_statement_result(
+        &mut self,
+        stmt_type: StatementType,
+    ) -> Result<Option<QueryResult>, Error> {
+        match stmt_type {
+            StatementType::GetIsolationLevel => {}
+            StatementType::GetTimeout | StatementType::GetOptimizationLevel => {
+                return Err(ProtocolError::InvalidPacket(format!(
+                    "the value of a {stmt_type:?} statement is not available through CAS"
+                ))
+                .into());
+            }
+            _ => return Ok(None),
+        }
+        let conn = self.conn_mut()?;
+        let req =
+            request::write_get_db_parameter(request::DB_PARAM_ISOLATION_LEVEL, &conn.cas_info());
+        let resp = conn.round_trip(&req).await?;
+        let (level, new_cas_info) = response::parse_get_db_parameter(&resp)?;
+        conn.set_cas_info(new_cas_info);
+        let (columns, rows) = response::isolation_level_result(level)?;
+        Ok(Some(QueryResult {
+            total_count: rows.len() as i32,
+            columns,
+            rows,
+        }))
     }
 
     /// Prepare a SQL statement for repeated execution.
@@ -628,6 +663,10 @@ impl Statement {
                     &mut all_rows,
                 )
                 .await?;
+        }
+
+        if let Some(result) = client.get_statement_result(self.statement_type).await? {
+            return Ok(result);
         }
 
         Ok(QueryResult {

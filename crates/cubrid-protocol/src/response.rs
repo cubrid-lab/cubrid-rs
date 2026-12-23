@@ -476,6 +476,50 @@ pub fn parse_fetch(
     Ok((FetchResult { tuple_count, rows }, cas_info))
 }
 
+/// Parse a `GetDbParameter` (FC=4) response for an integer parameter.
+pub fn parse_get_db_parameter(data: &[u8]) -> Result<(i32, [u8; SIZE_CAS_INFO]), ProtocolError> {
+    let mut reader = PacketReader::new(data);
+    let cas_info = reader.parse_cas_info()?;
+    let code = reader.parse_int()?;
+    if code < 0 {
+        let (code, message) = reader.read_error(reader.remaining())?;
+        return Err(ProtocolError::ServerError { code, message });
+    }
+    Ok((reader.parse_int()?, cas_info))
+}
+
+/// The one-row result of `GET TRANSACTION ISOLATION LEVEL`, named as `csql`
+/// prints it. CAS sends no value for that statement, only the parameter.
+pub fn isolation_level_result(
+    level: i32,
+) -> Result<(Vec<ColumnMetaData>, Vec<Vec<Value>>), ProtocolError> {
+    let name = match level {
+        4 => "READ COMMITTED",
+        5 => "REPEATABLE READ",
+        6 => "SERIALIZABLE",
+        other => {
+            return Err(ProtocolError::InvalidPacket(format!(
+                "unknown isolation level {other}"
+            )))
+        }
+    };
+    let column = ColumnMetaData {
+        column_type: DataType::String,
+        scale: 0,
+        precision: 0,
+        name: "Result".to_string(),
+        real_name: "Result".to_string(),
+        table_name: String::new(),
+        is_nullable: false,
+        default_value: String::new(),
+        is_auto_increment: false,
+        is_unique_key: false,
+        is_primary_key: false,
+        is_foreign_key: false,
+    };
+    Ok((vec![column], vec![vec![Value::String(name.to_string())]]))
+}
+
 /// Parse a `GetLastInsertId` (FC=40) response.
 pub fn parse_get_last_insert_id(
     data: &[u8],

@@ -6,10 +6,11 @@
 //! cubrid://[user[:password]]@host[:port]/database[?autocommit=true&timeout=30]
 //! ```
 
+use std::fmt;
 use std::time::Duration;
 
 /// Parsed DSN (Data Source Name) for a CUBRID connection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Dsn {
     /// Database host.
     pub host: String,
@@ -39,6 +40,24 @@ pub struct Dsn {
     pub ssl_ca: Option<String>,
 }
 
+// Written by hand so that logging a DSN never logs its password.
+impl fmt::Debug for Dsn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let password = if self.password.is_empty() { "" } else { "***" };
+        f.debug_struct("Dsn")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &password)
+            .field("auto_commit", &self.auto_commit)
+            .field("timeout", &self.timeout)
+            .field("ssl", &self.ssl)
+            .field("ssl_ca", &self.ssl_ca)
+            .finish()
+    }
+}
+
 impl Default for Dsn {
     fn default() -> Self {
         Self {
@@ -57,6 +76,10 @@ impl Default for Dsn {
 
 impl Dsn {
     /// Parse a CUBRID DSN string.
+    ///
+    /// Unknown query options and unrecognised values are errors, so that a typo
+    /// cannot silently change behaviour. Boolean options accept `true`, `1`,
+    /// `yes`, `false`, `0` and `no`. Errors never repeat credentials.
     ///
     /// # Format
     ///
@@ -81,7 +104,7 @@ impl Dsn {
         // Validate scheme
         let rest = dsn
             .strip_prefix("cubrid://")
-            .ok_or_else(|| format!("DSN must start with 'cubrid://', got: {dsn}"))?;
+            .ok_or_else(|| "DSN must start with 'cubrid://'".to_string())?;
 
         let mut result = Dsn::default();
 
@@ -157,33 +180,29 @@ impl Dsn {
 
         // Parse query parameters
         if let Some(qs) = query_part {
-            for param in qs.split('&') {
-                if let Some(eq_pos) = param.find('=') {
-                    let key = &param[..eq_pos];
-                    let val = &param[eq_pos + 1..];
-                    match key {
-                        "autocommit" => {
-                            result.auto_commit = matches!(val, "true" | "1" | "yes");
-                        }
-                        "timeout" => {
-                            result.timeout = Duration::from_secs(
-                                val.parse::<u64>()
-                                    .map_err(|e| format!("invalid timeout: {e}"))?,
-                            );
-                        }
-                        "ssl" => {
-                            // A typo must not silently mean plain text.
-                            result.ssl = match val {
-                                "true" | "1" => true,
-                                "false" | "0" => false,
-                                _ => return Err(format!("invalid ssl value: {val}")),
-                            };
-                        }
-                        "ssl_ca" => {
-                            result.ssl_ca = Some(percent_decode(val, "ssl_ca")?);
-                        }
-                        _ => {} // ignore unknown params
+            // With no credentials before the '?', an '@' after it means an
+            // unencoded '?' or '/' in the password moved it into the query.
+            if user_part.is_none() && qs.contains('@') {
+                return Err(CREDENTIALS_IN_QUERY.to_string());
+            }
+            for param in qs.split('&').filter(|param| !param.is_empty()) {
+                let (key, val) = param.split_once('=').unwrap_or((param, ""));
+                match key {
+                    "autocommit" => result.auto_commit = parse_bool(key, val)?,
+                    "timeout" => {
+                        result.timeout = Duration::from_secs(
+                            val.parse::<u64>()
+                                .map_err(|e| format!("invalid timeout: {e}"))?,
+                        );
                     }
+                    // A typo must not silently mean plain text.
+                    "ssl" => result.ssl = parse_bool(key, val)?,
+                    "ssl_ca" => {
+                        result.ssl_ca = Some(percent_decode(val, "ssl_ca")?);
+                    }
+                    // The "option name" may be part of a password.
+                    _ if param.contains('@') => return Err(CREDENTIALS_IN_QUERY.to_string()),
+                    _ => return Err(format!("unknown DSN option: {key}")),
                 }
             }
         }
@@ -192,6 +211,20 @@ impl Dsn {
             return Err("ssl_ca requires ssl=true".to_string());
         }
         Ok(result)
+    }
+}
+
+const CREDENTIALS_IN_QUERY: &str = "invalid DSN query: percent-encode '?', '/' and '@' in \
+    credentials, and '@' as %40 in ssl_ca when there are no credentials";
+
+/// Read a boolean option. The error names the option, never its value.
+fn parse_bool(option: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(format!(
+            "invalid {option} value in DSN: use true, false, 1, 0, yes or no"
+        )),
     }
 }
 
@@ -375,9 +408,62 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_unknown_params_ignored() {
-        let dsn = Dsn::parse("cubrid://dba:@localhost:33000/db?unknown=value").unwrap();
-        assert_eq!(dsn.database, "db");
+    fn a_misspelled_option_is_named_and_rejected() {
+        let err = Dsn::parse("cubrid://dba:@localhost/db?timout=5").unwrap_err();
+        assert!(err.contains("timout"), "{err}");
+        Dsn::parse("cubrid://dba:@localhost/db?").unwrap();
+        Dsn::parse("cubrid://dba:@localhost/db?timeout=5&").unwrap();
+    }
+
+    #[test]
+    fn an_at_sign_in_the_ca_path_does_not_hide_a_misspelled_option() {
+        let err =
+            Dsn::parse("cubrid://u:p@h/db?timout=5&ssl=true&ssl_ca=/home/u@x/ca.pem").unwrap_err();
+        assert!(err.contains("timout"), "{err}");
+        let dsn = Dsn::parse("cubrid://u:p@h/db?ssl=true&ssl_ca=/home/u@x/ca.pem").unwrap();
+        assert_eq!(dsn.ssl_ca.as_deref(), Some("/home/u@x/ca.pem"));
+    }
+
+    #[test]
+    fn autocommit_never_turns_off_by_accident() {
+        for value in ["TRUE", "on", "off", "", "2"] {
+            let dsn = format!("cubrid://dba:@localhost/db?autocommit={value}");
+            let err = Dsn::parse(&dsn).unwrap_err();
+            assert!(err.contains("autocommit"), "{err}");
+        }
+        for (value, expected) in [("no", false), ("0", false), ("yes", true)] {
+            let dsn = format!("cubrid://dba:@localhost/db?autocommit={value}");
+            assert_eq!(Dsn::parse(&dsn).unwrap().auto_commit, expected);
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_the_password() {
+        let dsn = Dsn::parse("cubrid://u:s3cret@127.0.0.1:33000/db").unwrap();
+        let text = format!("{dsn:?}");
+        assert!(!text.contains("s3cret"), "{text}");
+        assert!(text.contains("***"), "{text}");
+    }
+
+    #[test]
+    fn no_parse_error_repeats_the_password() {
+        for dsn in [
+            "cubrdi://u:s3cret@127.0.0.1:33000/db",
+            "u:s3cret@127.0.0.1/db",
+            "cubrid://u:s3cret@127.0.0.1",
+            "cubrid://u:s3cret@127.0.0.1:port/db",
+            "cubrid://u:s3cret@127.0.0.1/db?ssl=maybe",
+            "cubrid://u:s3cret@127.0.0.1/db?ssl_ca=/x",
+            // An unencoded '?' or '/' moves the password into the query part.
+            "cubrid://u:1/x?s3cret@127.0.0.1/db",
+            "cubrid://u:1/x?s3cret=1@127.0.0.1/db",
+            "cubrid://u:1/x?timeout=s3cret@127.0.0.1/db",
+            "cubrid://u:1/x?ssl=s3cret@127.0.0.1/db",
+            "cubrid://u:1/x?ssl=true&ssl_ca=s3cret@127.0.0.1/db",
+        ] {
+            let err = Dsn::parse(dsn).unwrap_err();
+            assert!(!err.contains("s3cret"), "{dsn} leaked: {err}");
+        }
     }
 
     #[test]

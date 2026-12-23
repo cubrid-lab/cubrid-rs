@@ -6,12 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+- `Dsn::parse` rejects unknown options and unrecognised boolean values instead of
+  ignoring them or treating them as `false` (#107).
+
+### Security
+- `Dsn` and `PoolConfig` debug output and DSN parse errors no longer contain the
+  password (#106).
+
 ### Added
 - Opt-in TLS (`tls` cargo feature; DSN `ssl=true`, `ssl_ca=...`) for brokers with
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 
 ### Fixed
 - `ColumnMetaData::is_nullable` reported the opposite of the schema (#105).
+- `query("GET TRANSACTION ISOLATION LEVEL")` returns the level instead of an empty
+  result; other `GET` statements return an error. `StatementType` gains three
+  variants (#108).
 - `SyncPool::get` no longer lends a connection that finished connecting after the
   pool was closed.
 - Hostile element counts in CAS replies are rejected instead of aborting the
