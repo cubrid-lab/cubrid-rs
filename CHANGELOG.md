@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   password (#106).
 
 ### Added
+- `ping_idle_on_checkout` on both pools pings an idle connection before lending it
+  and replaces a dead one (#97).
 - `SyncPool::get_timeout` and `AsyncPool::get_timeout` wait for a lease, in arrival
   order, up to a deadline; `get` still fails at once (#96).
 - Opt-in TLS (`tls` cargo feature; DSN `ssl=true`, `ssl_ca=...`) for brokers with
