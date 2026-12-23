@@ -435,3 +435,95 @@ async fn test_async_pool_does_not_leak_open_transaction() {
         .unwrap();
     pool.close().await;
 }
+
+// ─── Idle connection check ───────────────────────────────────────────────────
+
+/// A local TCP relay in front of the broker, so a test can cut the connections
+/// the way a server or network drops an idle session.
+struct Relay {
+    dsn: String,
+    sockets: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl Relay {
+    fn start() -> Self {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        let target = cubrid_client::Dsn::parse(&get_dsn()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dsn = format!(
+            "cubrid://{}:{}@127.0.0.1:{}/{}",
+            target.user,
+            target.password,
+            listener.local_addr().unwrap().port(),
+            target.database
+        );
+        let sockets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepted = std::sync::Arc::clone(&sockets);
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let broker = TcpStream::connect((target.host.as_str(), target.port)).unwrap();
+                for (from, to) in [(&client, &broker), (&broker, &client)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+                accepted.lock().unwrap().extend([client, broker]);
+            }
+        });
+        Self { dsn, sockets }
+    }
+
+    fn cut(&self) {
+        for socket in self.sockets.lock().unwrap().drain(..) {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn config(&self) -> PoolConfig {
+        PoolConfig::new(&self.dsn).max_size(1).min_idle(1)
+    }
+}
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_sync_pool_replaces_a_dead_idle_connection() {
+    let relay = Relay::start();
+    let unchecked = SyncPool::new(relay.config()).unwrap();
+    let checked = SyncPool::new(relay.config())
+        .unwrap()
+        .ping_idle_on_checkout();
+    relay.cut();
+
+    let lent_dead = unchecked.get().unwrap().query("SELECT 1", &[]);
+    assert!(lent_dead.is_err(), "the cut did not kill the idle session");
+    let rows = checked.get().unwrap().query("SELECT 1", &[]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(checked.status().total(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_pool_replaces_a_dead_idle_connection() {
+    let relay = Relay::start();
+    let unchecked = AsyncPool::new(relay.config()).await.unwrap();
+    let checked = AsyncPool::new(relay.config())
+        .await
+        .unwrap()
+        .ping_idle_on_checkout();
+    relay.cut();
+
+    let lent_dead = unchecked.get().await.unwrap().query("SELECT 1", &[]).await;
+    assert!(lent_dead.is_err(), "the cut did not kill the idle session");
+    let rows = checked
+        .get()
+        .await
+        .unwrap()
+        .query("SELECT 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(checked.status().await.total(), 1);
+}

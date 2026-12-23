@@ -114,6 +114,10 @@ When the pool is at `max_size`, `get` fails at once with `PoolExhausted`. Use
 `get_timeout(duration)` to wait for a returned connection instead; waiting callers
 are served in arrival order.
 
+A server or network can drop an idle session. Build the pool with
+`.ping_idle_on_checkout()` to ping an idle connection before lending it and to
+replace a dead one, at the cost of one round trip per checkout.
+
 ## Prepared statements
 
 | Call (sync and Tokio) | Binding | Notes |

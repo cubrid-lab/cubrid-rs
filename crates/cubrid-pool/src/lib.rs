@@ -168,6 +168,8 @@ struct SyncPoolInner {
     idle: VecDeque<cubrid_client::Client>,
     active_count: usize,
     closed: bool,
+    /// Ping an idle connection before lending it.
+    ping_idle: bool,
     /// Tickets of callers blocked in `get_timeout`, oldest first. Only the
     /// front one may take capacity, and `get` takes none while any wait.
     waiters: VecDeque<u64>,
@@ -220,11 +222,26 @@ impl SyncPool {
                 idle,
                 active_count: 0,
                 closed: false,
+                ping_idle: false,
                 waiters: VecDeque::new(),
                 next_ticket: 0,
                 changed: Arc::new(Condvar::new()),
             })),
         })
+    }
+
+    /// Check each idle connection with [`ping`](cubrid_client::Client::ping) before lending
+    /// it, and replace one that does not answer. Off by default; it costs one
+    /// round trip per checkout of an idle connection.
+    ///
+    /// Only the pool's own health check is sent: no statement is ever replayed.
+    /// A connection that dies after the check still fails on first use. Each
+    /// ping of a peer that never answers waits up to the DSN `timeout`, and idle
+    /// connections are tried one after another, so a checkout can take that long
+    /// once per idle connection. The `get_timeout` deadline does not cover it.
+    pub fn ping_idle_on_checkout(self) -> Self {
+        self.inner.lock().unwrap().ping_idle = true;
+        self
     }
 
     /// Get a connection from the pool.
@@ -293,36 +310,47 @@ impl SyncPool {
 
     /// Lease an idle connection or open a new one. The caller has checked that
     /// the pool is open and has capacity.
-    fn take(
-        &self,
-        mut inner: MutexGuard<'_, SyncPoolInner>,
+    fn take<'a>(
+        &'a self,
+        mut inner: MutexGuard<'a, SyncPoolInner>,
     ) -> Result<SyncPooledConnection, Error> {
-        // Try to get an idle connection
-        if let Some(client) = inner.idle.pop_front() {
-            inner.active_count += 1;
-            return Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)));
+        inner.active_count += 1;
+        while let Some(mut client) = inner.idle.pop_front() {
+            if !inner.ping_idle {
+                return Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)));
+            }
+            // A round trip: drop the lock. The slot stays counted meanwhile.
+            drop(inner);
+            // A dead one is dropped here, outside the lock: closing writes too.
+            let answered = client.ping().is_ok().then_some(client);
+            inner = self.inner.lock().unwrap();
+            if inner.closed {
+                inner.release_slot();
+                return Err(Error::PoolClosed);
+            }
+            if let Some(client) = answered {
+                return Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)));
+            }
+            // Dead: discard it and try the next one, or connect.
         }
 
-        {
-            let dsn = inner.config.dsn.clone();
-            inner.active_count += 1;
-            // Drop lock before connecting
-            drop(inner);
-            let connected = cubrid_client::Client::connect(&dsn);
-            let mut inner = self.inner.lock().unwrap();
-            match connected {
-                // Closed while connecting: never hand out a lease after close.
-                Ok(client) if !inner.closed => {
-                    Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)))
-                }
-                Ok(_) => {
-                    inner.release_slot();
-                    Err(Error::PoolClosed)
-                }
-                Err(e) => {
-                    inner.release_slot();
-                    Err(e.into())
-                }
+        let dsn = inner.config.dsn.clone();
+        // Drop lock before connecting
+        drop(inner);
+        let connected = cubrid_client::Client::connect(&dsn);
+        let mut inner = self.inner.lock().unwrap();
+        match connected {
+            // Closed while connecting: never hand out a lease after close.
+            Ok(client) if !inner.closed => {
+                Ok(SyncPooledConnection::new(client, Arc::clone(&self.inner)))
+            }
+            Ok(_) => {
+                inner.release_slot();
+                Err(Error::PoolClosed)
+            }
+            Err(e) => {
+                inner.release_slot();
+                Err(e.into())
             }
         }
     }
@@ -409,12 +437,29 @@ struct AsyncPoolInner {
     idle: VecDeque<cubrid_tokio::Client>,
     active_count: usize,
     closed: bool,
+    /// Ping an idle connection before lending it.
+    ping_idle: bool,
     /// Callers waiting in `get_timeout`, oldest first. Only the front one may
     /// take capacity, and `get` takes none while any wait.
     waiters: VecDeque<Arc<Notify>>,
 }
 
+/// A slot counted for a caller, with the idle connection that goes with it.
+struct Claim {
+    idle: Option<cubrid_tokio::Client>,
+    dsn: String,
+}
+
 impl AsyncPoolInner {
+    /// Count one more lease. The caller has checked for capacity.
+    fn claim(&mut self) -> Claim {
+        self.active_count += 1;
+        Claim {
+            idle: self.idle.pop_front(),
+            dsn: self.config.dsn.clone(),
+        }
+    }
+
     fn has_capacity(&self) -> bool {
         !self.idle.is_empty() || self.active_count < self.config.max_size
     }
@@ -518,9 +563,24 @@ impl AsyncPool {
                 idle,
                 active_count: 0,
                 closed: false,
+                ping_idle: false,
                 waiters: VecDeque::new(),
             })),
         })
+    }
+
+    /// Check each idle connection with [`ping`](cubrid_tokio::Client::ping) before lending
+    /// it, and replace one that does not answer. Off by default; it costs one
+    /// round trip per checkout of an idle connection.
+    ///
+    /// Only the pool's own health check is sent: no statement is ever replayed.
+    /// A connection that dies after the check still fails on first use. Each
+    /// ping of a peer that never answers waits up to the DSN `timeout`, and idle
+    /// connections are tried one after another, so a checkout can take that long
+    /// once per idle connection. The `get_timeout` deadline does not cover it.
+    pub fn ping_idle_on_checkout(self) -> Self {
+        lock_async(&self.inner).ping_idle = true;
+        self
     }
 
     /// Get a connection from the pool.
@@ -535,7 +595,7 @@ impl AsyncPool {
     /// its reserved slot is released. If the pool is closed while connecting,
     /// the new connection is discarded and `Error::PoolClosed` is returned.
     pub async fn get(&self) -> Result<AsyncPooledConnection, Error> {
-        let dsn = {
+        let claim = {
             let mut inner = lock_async(&self.inner);
             if inner.closed {
                 return Err(Error::PoolClosed);
@@ -543,18 +603,9 @@ impl AsyncPool {
             if !inner.waiters.is_empty() || !inner.has_capacity() {
                 return Err(inner.exhausted());
             }
-
-            // Try to get an idle connection
-            if let Some(client) = inner.idle.pop_front() {
-                inner.active_count += 1;
-                return Ok(AsyncPooledConnection::new(client, Arc::clone(&self.inner)));
-            }
-
-            // Reserve a slot for a new connection
-            inner.active_count += 1;
-            inner.config.dsn.clone()
+            inner.claim()
         };
-        self.connect(dsn).await
+        self.lend(claim).await
     }
 
     /// Like [`get`](Self::get), but wait up to `timeout` for a lease to be
@@ -576,11 +627,7 @@ impl AsyncPool {
                 return Err(Error::PoolClosed);
             }
             if inner.waiters.is_empty() && inner.has_capacity() {
-                inner.active_count += 1;
-                Err(match inner.idle.pop_front() {
-                    Some(client) => Ok(AsyncPooledConnection::new(client, Arc::clone(&self.inner))),
-                    None => Err(inner.config.dsn.clone()),
-                })
+                Err(inner.claim())
             } else {
                 let notify = Arc::new(Notify::new());
                 inner.waiters.push_back(Arc::clone(&notify));
@@ -592,8 +639,7 @@ impl AsyncPool {
         };
         let waiter = match arrival {
             Ok(waiter) => waiter,
-            Err(Ok(lease)) => return Ok(lease),
-            Err(Err(dsn)) => return self.connect(dsn).await,
+            Err(claim) => return self.lend(claim).await,
         };
 
         let deadline = tokio::time::Instant::now().checked_add(timeout);
@@ -614,13 +660,7 @@ impl AsyncPool {
                         .is_some_and(|front| Arc::ptr_eq(front, &waiter.notify));
                     if first && inner.has_capacity() {
                         // Claim the slot before leaving the line.
-                        inner.active_count += 1;
-                        return Ok(match inner.idle.pop_front() {
-                            Some(client) => {
-                                Ok(AsyncPooledConnection::new(client, Arc::clone(&self.inner)))
-                            }
-                            None => Err(inner.config.dsn.clone()),
-                        });
+                        return Ok(inner.claim());
                     }
                 }
                 waiter.notify.notified().await;
@@ -631,17 +671,33 @@ impl AsyncPool {
             Err(_) => return Err(lock_async(&self.inner).exhausted()),
         };
         drop(waiter);
-        match claimed {
-            Ok(lease) => Ok(lease),
-            Err(dsn) => self.connect(dsn).await,
-        }
+        self.lend(claimed).await
     }
 
-    /// Open a connection for a slot the caller has already counted.
-    async fn connect(&self, dsn: String) -> Result<AsyncPooledConnection, Error> {
+    /// Turn a claimed slot into a lease: hand out the idle connection, after a
+    /// ping if asked for, or open a new one.
+    async fn lend(&self, claim: Claim) -> Result<AsyncPooledConnection, Error> {
+        let Claim { mut idle, dsn } = claim;
+        // Releases the slot if this future is cancelled or fails.
         let reservation = Reservation {
             pool: Some(Arc::clone(&self.inner)),
         };
+        while let Some(mut client) = idle.take() {
+            if !lock_async(&self.inner).ping_idle {
+                return Ok(reservation.into_lease(client));
+            }
+            let alive = client.ping().await.is_ok();
+            let mut inner = lock_async(&self.inner);
+            if inner.closed {
+                return Err(Error::PoolClosed);
+            }
+            if alive {
+                drop(inner);
+                return Ok(reservation.into_lease(client));
+            }
+            // Dead: discard it and try the next one, or connect.
+            idle = inner.idle.pop_front();
+        }
 
         let client = cubrid_tokio::Client::connect(&dsn).await?;
         if lock_async(&self.inner).closed {
@@ -1162,6 +1218,7 @@ mod tests {
                 idle: VecDeque::new(),
                 active_count: 1,
                 closed: false,
+                ping_idle: false,
                 waiters: VecDeque::new(),
             })),
         };
