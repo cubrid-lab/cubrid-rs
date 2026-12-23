@@ -1488,3 +1488,30 @@ fn test_session_survives_commit_and_rollback() {
     assert_eq!(rows.rows[0][0], Value::Int(42));
     client.close().expect("close");
 }
+
+#[test]
+#[ignore]
+fn test_column_nullability_matches_the_schema() {
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    let table = "rs_nullability_105";
+    client
+        .execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
+        .unwrap();
+    client
+        .execute(
+            &format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, nn VARCHAR(10) NOT NULL, opt VARCHAR(10))"
+            ),
+            &[],
+        )
+        .unwrap();
+    let sql = format!("SELECT id, nn, opt FROM {table}");
+    let result = client.query(&sql, &[]).unwrap();
+    let mut statement = client.prepare(&sql).unwrap();
+    for columns in [&result.columns[..], statement.columns()] {
+        let nullable: Vec<bool> = columns.iter().map(|c| c.is_nullable).collect();
+        assert_eq!(nullable, [false, false, true]);
+    }
+    statement.close(&mut client).unwrap();
+    client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
+}
