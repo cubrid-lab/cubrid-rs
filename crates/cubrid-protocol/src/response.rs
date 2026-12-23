@@ -145,6 +145,17 @@ pub fn parse_result_infos(
     Ok(infos)
 }
 
+fn parse_zone(
+    reader: &mut PacketReader<'_>,
+    size: usize,
+    fixed: usize,
+) -> Result<String, ProtocolError> {
+    let length = size.checked_sub(fixed).ok_or_else(|| {
+        ProtocolError::InvalidPacket(format!("zoned value of {size} bytes is too short"))
+    })?;
+    reader.parse_null_term_string(length)
+}
+
 /// Read a single typed column value from the reader.
 ///
 /// `col_type` is the CUBRID data type; `size` is the byte count to read.
@@ -220,6 +231,34 @@ pub fn read_value(
                 hour,
                 minute,
                 second,
+            })
+        }
+        // The zone text follows the fixed-size fields.
+        DataType::TimestampTz | DataType::TimestampLtz => {
+            let (year, month, day, hour, minute, second) = reader.parse_timestamp()?;
+            let zone = parse_zone(reader, size, 6 * SIZE_SHORT)?;
+            Ok(Value::TimestampTz {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                zone,
+            })
+        }
+        DataType::DatetimeTz | DataType::DatetimeLtz => {
+            let (year, month, day, hour, minute, second, ms) = reader.parse_datetime()?;
+            let zone = parse_zone(reader, size, SIZE_DATETIME)?;
+            Ok(Value::DatetimeTz {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                ms,
+                zone,
             })
         }
         DataType::Bit | DataType::VarBit | DataType::Blob | DataType::Clob => {

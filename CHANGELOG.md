@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Added
+- `TIMESTAMPTZ`, `TIMESTAMPLTZ`, `DATETIMETZ` and `DATETIMELTZ` values decode into
+  `Value::TimestampTz` / `Value::DatetimeTz` (#104). Exhaustive matches on `Value`
+  or `DataType` need the new variants.
+
+### Added
 - Opt-in TLS (`tls` cargo feature; DSN `ssl=true`, `ssl_ca=...`) for brokers with
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 
