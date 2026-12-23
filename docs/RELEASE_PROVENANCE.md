@@ -19,8 +19,8 @@ matched `docs/releases/v0.1.0.md` when audited.
 | Crates on crates.io | None of `cubrid-protocol`, `cubrid-client`, `cubrid-tokio`, `cubrid-pool` is published. v0.1.0 is a source tag only. |
 | Credit: @yeongseon | The history up to the tag has one author. |
 
-The `0.1.0` entry in `CHANGELOG.md` also lists schema reflection; the tagged source
-has none.
+The `0.1.0` entry in `CHANGELOG.md` also listed schema reflection; the tagged source
+has none (only the unused `SchemaInfo` function code).
 
 **Editorial verdict:** two statements in the original body could not be relied on.
 
@@ -29,4 +29,5 @@ compatibility bullet now states that neither the Rust minimum nor a server versi
 was verified and that no crate was published, and "configurable isolation" was
 removed. Tag, title, dates and assets are unchanged. Public body SHA-256 before
 `9cac0211…`, after `2d2a1bdc…`. The findings above describe the original body.
-The `CHANGELOG.md` entry is unchanged.
+The schema reflection line was removed from the `CHANGELOG.md` entry afterwards
+(maintainer requested).
