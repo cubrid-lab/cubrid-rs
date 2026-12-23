@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn test_statement_type_from_u8_unknown() {
-        assert_eq!(StatementType::from_u8(25), StatementType::Unknown);
+        assert_eq!(StatementType::from_u8(28), StatementType::Unknown);
         assert_eq!(StatementType::from_u8(100), StatementType::Unknown);
         assert_eq!(StatementType::from_u8(255), StatementType::Unknown);
     }
