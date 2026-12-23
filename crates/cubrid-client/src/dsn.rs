@@ -180,6 +180,11 @@ impl Dsn {
 
         // Parse query parameters
         if let Some(qs) = query_part {
+            // With no credentials before the '?', an '@' after it means an
+            // unencoded '?' or '/' in the password moved it into the query.
+            if user_part.is_none() && qs.contains('@') {
+                return Err(CREDENTIALS_IN_QUERY.to_string());
+            }
             for param in qs.split('&').filter(|param| !param.is_empty()) {
                 let (key, val) = param.split_once('=').unwrap_or((param, ""));
                 match key {
@@ -195,13 +200,8 @@ impl Dsn {
                     "ssl_ca" => {
                         result.ssl_ca = Some(percent_decode(val, "ssl_ca")?);
                     }
-                    // An '@' here means an unencoded '?' split the credentials,
-                    // and the "option name" may be part of the password.
-                    _ if qs.contains('@') => {
-                        return Err("unknown option in DSN; percent-encode '?', '/' \
-                                    and '@' in credentials"
-                            .to_string());
-                    }
+                    // The "option name" may be part of a password.
+                    _ if param.contains('@') => return Err(CREDENTIALS_IN_QUERY.to_string()),
                     _ => return Err(format!("unknown DSN option: {key}")),
                 }
             }
@@ -213,6 +213,9 @@ impl Dsn {
         Ok(result)
     }
 }
+
+const CREDENTIALS_IN_QUERY: &str = "invalid DSN query: percent-encode '?', '/' and '@' in \
+    credentials, and '@' as %40 in ssl_ca when there are no credentials";
 
 /// Read a boolean option. The error names the option, never its value.
 fn parse_bool(option: &str, value: &str) -> Result<bool, String> {
@@ -413,6 +416,15 @@ mod tests {
     }
 
     #[test]
+    fn an_at_sign_in_the_ca_path_does_not_hide_a_misspelled_option() {
+        let err =
+            Dsn::parse("cubrid://u:p@h/db?timout=5&ssl=true&ssl_ca=/home/u@x/ca.pem").unwrap_err();
+        assert!(err.contains("timout"), "{err}");
+        let dsn = Dsn::parse("cubrid://u:p@h/db?ssl=true&ssl_ca=/home/u@x/ca.pem").unwrap();
+        assert_eq!(dsn.ssl_ca.as_deref(), Some("/home/u@x/ca.pem"));
+    }
+
+    #[test]
     fn autocommit_never_turns_off_by_accident() {
         for value in ["TRUE", "on", "off", "", "2"] {
             let dsn = format!("cubrid://dba:@localhost/db?autocommit={value}");
@@ -447,6 +459,7 @@ mod tests {
             "cubrid://u:1/x?s3cret=1@127.0.0.1/db",
             "cubrid://u:1/x?timeout=s3cret@127.0.0.1/db",
             "cubrid://u:1/x?ssl=s3cret@127.0.0.1/db",
+            "cubrid://u:1/x?ssl=true&ssl_ca=s3cret@127.0.0.1/db",
         ] {
             let err = Dsn::parse(dsn).unwrap_err();
             assert!(!err.contains("s3cret"), "{dsn} leaked: {err}");
