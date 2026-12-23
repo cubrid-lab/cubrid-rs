@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 
 ### Fixed
+- `query("GET TRANSACTION ISOLATION LEVEL")` returns the level instead of an empty
+  result; other `GET` statements return an error. `StatementType` gains three
+  variants (#108).
 - `SyncPool::get` no longer lends a connection that finished connecting after the
   pool was closed.
 - Hostile element counts in CAS replies are rejected instead of aborting the

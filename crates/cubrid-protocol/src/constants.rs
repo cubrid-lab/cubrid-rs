@@ -279,6 +279,12 @@ pub enum StatementType {
     Delete = 23,
     /// CALL statement.
     Call = 24,
+    /// `GET TRANSACTION ISOLATION LEVEL` statement.
+    GetIsolationLevel = 25,
+    /// `GET LOCK TIMEOUT` statement.
+    GetTimeout = 26,
+    /// `GET OPTIMIZATION` statement.
+    GetOptimizationLevel = 27,
     /// Stored procedure call.
     CallSP = 0x7E,
     /// Unknown statement type.
@@ -314,6 +320,9 @@ impl StatementType {
             22 => Self::Update,
             23 => Self::Delete,
             24 => Self::Call,
+            25 => Self::GetIsolationLevel,
+            26 => Self::GetTimeout,
+            27 => Self::GetOptimizationLevel,
             0x7E => Self::CallSP,
             _ => Self::Unknown,
         }
