@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 
 ### Fixed
+- `ColumnMetaData::is_nullable` reported the opposite of the schema (#105).
 - `query("GET TRANSACTION ISOLATION LEVEL")` returns the level instead of an empty
   result; other `GET` statements return an error. `StatementType` gains three
   variants (#108).

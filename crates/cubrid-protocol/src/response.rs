@@ -48,7 +48,7 @@ fn checked_count(
 /// [i32 name_len] [name_bytes]
 /// [i32 real_name_len] [real_name_bytes]
 /// [i32 table_name_len] [table_name_bytes]
-/// [u8 is_nullable]
+/// [u8 is_not_null]          — 1 for NOT NULL and primary key columns
 /// [i32 default_len] [default_bytes]
 /// [u8 is_auto_increment]
 /// [u8 is_unique_key]
@@ -84,7 +84,7 @@ pub fn parse_column_metadata(
         let table_name_len = reader.parse_int()? as usize;
         let table_name = reader.parse_null_term_string(table_name_len)?;
 
-        let is_nullable = reader.parse_byte()? == 1;
+        let is_nullable = reader.parse_byte()? == 0;
         let default_len = reader.parse_int()? as usize;
         let default_value = reader.parse_null_term_string(default_len)?;
         let is_auto_increment = reader.parse_byte()? == 1;
@@ -576,8 +576,8 @@ mod tests {
         buf.extend_from_slice(&((tbl.len() + 1) as i32).to_be_bytes());
         buf.extend_from_slice(tbl);
         buf.push(0x00);
-        // is_nullable
-        buf.push(1);
+        // is_not_null
+        buf.push(0);
         // default_value (empty)
         buf.extend_from_slice(&1i32.to_be_bytes());
         buf.push(0x00);
