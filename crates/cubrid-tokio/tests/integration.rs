@@ -1576,3 +1576,27 @@ async fn test_async_session_survives_commit_and_rollback() {
     assert_eq!(rows.rows[0][0], Value::Int(42));
     client.close().await.expect("close");
 }
+
+#[tokio::test]
+#[ignore]
+async fn test_async_get_isolation_level_returns_the_level_that_was_set() {
+    let mut client = Client::connect(&test_dsn()).await.unwrap();
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        client
+            .execute(&format!("SET TRANSACTION ISOLATION LEVEL {level}"), &[])
+            .await
+            .unwrap();
+        let result = client
+            .query("GET TRANSACTION ISOLATION LEVEL", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![cubrid_protocol::value::Value::String(
+                level.to_string()
+            )]]
+        );
+    }
+    assert!(client.query("GET OPTIMIZATION LEVEL", &[]).await.is_err());
+    client.ping().await.unwrap();
+}
