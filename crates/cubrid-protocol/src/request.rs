@@ -242,6 +242,17 @@ fn encode_one_param(w: &mut PacketWriter, value: &Value) {
     }
 }
 
+/// Database parameter id of the transaction isolation level.
+pub const DB_PARAM_ISOLATION_LEVEL: i32 = 1;
+
+/// Build a `GetDbParameter` (FC=4) request.
+pub fn write_get_db_parameter(parameter: i32, cas_info: &[u8; SIZE_CAS_INFO]) -> Vec<u8> {
+    let mut w = PacketWriter::new();
+    w.write_byte(FunctionCode::GetDbParameter as u8);
+    w.add_int(parameter);
+    PacketWriter::build_request(w.as_bytes(), cas_info)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

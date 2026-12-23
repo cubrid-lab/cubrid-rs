@@ -1489,6 +1489,59 @@ fn test_session_survives_commit_and_rollback() {
     client.close().expect("close");
 }
 
+#[test]
+#[ignore]
+fn test_get_isolation_level_returns_the_level_that_was_set() {
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        client
+            .execute(&format!("SET TRANSACTION ISOLATION LEVEL {level}"), &[])
+            .unwrap();
+        let expected = cubrid_protocol::value::Value::String(level.to_string());
+
+        let direct = client
+            .query("GET TRANSACTION ISOLATION LEVEL", &[])
+            .unwrap();
+        assert_eq!(direct.rows, [vec![expected.clone()]]);
+        assert_eq!(direct.columns.len(), 1);
+
+        let mut statement = client.prepare("GET TRANSACTION ISOLATION LEVEL").unwrap();
+        let prepared = statement.query_with(&mut client, &[]).unwrap();
+        assert_eq!(prepared.rows, [vec![expected]]);
+        statement.close(&mut client).unwrap();
+    }
+    // A value CAS cannot deliver is an error, never an empty success.
+    assert!(client.query("GET OPTIMIZATION LEVEL", &[]).is_err());
+    client.ping().unwrap();
+}
+
+#[test]
+#[ignore]
+fn test_column_nullability_matches_the_schema() {
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    let table = "rs_nullability_105";
+    client
+        .execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
+        .unwrap();
+    client
+        .execute(
+            &format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, nn VARCHAR(10) NOT NULL, opt VARCHAR(10))"
+            ),
+            &[],
+        )
+        .unwrap();
+    let sql = format!("SELECT id, nn, opt FROM {table}");
+    let result = client.query(&sql, &[]).unwrap();
+    let mut statement = client.prepare(&sql).unwrap();
+    for columns in [&result.columns[..], statement.columns()] {
+        let nullable: Vec<bool> = columns.iter().map(|c| c.is_nullable).collect();
+        assert_eq!(nullable, [false, false, true]);
+    }
+    statement.close(&mut client).unwrap();
+    client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
+}
+
 // Expected texts are what `csql` shows for the same literals (#104).
 #[test]
 #[ignore]
