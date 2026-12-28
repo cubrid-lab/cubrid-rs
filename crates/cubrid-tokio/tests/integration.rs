@@ -1600,3 +1600,78 @@ async fn test_async_get_isolation_level_returns_the_level_that_was_set() {
     assert!(client.query("GET OPTIMIZATION LEVEL", &[]).await.is_err());
     client.ping().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_call_and_evaluate_return_their_value() {
+    let mut client = Client::connect(&test_dsn()).await.expect("connect");
+    for (sql, expected) in [
+        ("EVALUATE 1 + 1", Value::Int(2)),
+        ("EVALUATE CAST('1.50' AS NUMERIC(5,2))", Value::from("1.50")),
+        ("EVALUATE NULL", Value::Null),
+        (
+            "CALL find_user('no such user') ON CLASS db_user",
+            Value::Null,
+        ),
+    ] {
+        let direct = client.query(sql, &[]).await.unwrap();
+        assert_eq!(direct.rows, [[expected.clone()]], "{sql}");
+        let mut stmt = client.prepare(sql).await.unwrap();
+        for _ in 0..2 {
+            let prepared = stmt.query_with(&mut client, &[]).await.unwrap();
+            assert_eq!(prepared.rows, [[expected.clone()]], "{sql}");
+        }
+        stmt.close(&mut client).await.unwrap();
+    }
+    let bound = client
+        .query("EVALUATE ? + 1", &[Value::Int(41)])
+        .await
+        .unwrap();
+    assert_eq!(bound.rows, [[Value::Int(42)]]);
+
+    let user = "CALL find_user('public') ON CLASS db_user";
+    let user = client.query(user, &[]).await.unwrap();
+    assert!(matches!(user.rows[0][0], Value::Oid(_)), "{user:?}");
+}
+
+/// The server leaves a `CALL` uncommitted until its row is fetched, also with auto-commit
+/// on. `CALL add_user` is a write that every supported version has without a stored
+/// procedure server.
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_call_is_committed_in_auto_commit_mode() {
+    let mut other = Client::connect(&test_dsn()).await.expect("connect");
+    let find = "SELECT 1 FROM db_user WHERE name = UPPER(?)";
+    for mode in ["direct", "prepared", "query", "manual"] {
+        let user = format!("rs_call_async_{mode}");
+        let drop_user = format!("DROP USER {user}");
+        let _ = other.execute(&drop_user, &[]).await; // left by an interrupted run
+
+        let mut client = Client::connect(&test_dsn()).await.expect("connect");
+        let call = format!("CALL add_user('{user}', '') ON CLASS db_user");
+        match mode {
+            "query" => {
+                client.query(&call, &[]).await.unwrap();
+            }
+            "prepared" => {
+                let mut stmt = client.prepare(&call).await.unwrap();
+                stmt.execute(&mut client, &[]).await.unwrap();
+            }
+            _ => {
+                client.set_auto_commit(mode != "manual");
+                client.execute(&call, &[]).await.unwrap();
+            }
+        }
+        assert_eq!(client.in_transaction(), mode == "manual");
+        client.close().await.unwrap();
+
+        let found = other
+            .query(find, &[Value::from(user.as_str())])
+            .await
+            .unwrap();
+        assert_eq!(found.len(), usize::from(mode != "manual"), "{mode}");
+        if mode != "manual" {
+            other.execute(&drop_user, &[]).await.unwrap();
+        }
+    }
+}

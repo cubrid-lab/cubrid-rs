@@ -161,7 +161,7 @@ flowchart LR
 ```
 
 - **DATA_LENGTH**: 4-byte big-endian unsigned integer. Length of the PAYLOAD only (does not include the 8-byte header).
-- **CAS_INFO**: 4-byte opaque token received from the server during connection. Must be echoed back verbatim on every request.
+- **CAS_INFO**: 4-byte opaque token received from the server during connection. Every reply carries it, and its first byte is 1 while a transaction is open (section 11). Must be echoed back verbatim on every request.
 - **PAYLOAD**: Function-code-specific binary data.
 
 ### Request Payload Structure
@@ -481,7 +481,13 @@ Cross-referencing with cubrid-go revealed the special handling: when all column 
 
 The type in front of the value has the same one- or two-byte form as in the column metadata. Current servers send two bytes, for example `0x80 0x08` for an `INT`.
 
-The same applies to a `SELECT` whose column is a bound value, such as `SELECT ?`: the column type is 0 and every value carries its own type.
+The same applies to a `SELECT` whose column is a bound value, such as `SELECT ?`: the column type is 0 and every value carries its own type. `EVALUATE` does the same.
+
+### The row must be fetched, and that commits it
+
+The reply to EXECUTE of a `CALL` or an `EVALUATE` announces one row but does not contain it. A separate FETCH returns it.
+
+In auto-commit mode the server commits such a statement in reply to that FETCH, not to EXECUTE. Closing the handle does not commit it, and closing the connection rolls it back. The first byte of CAS_INFO in every reply tells which it is: 1 while a transaction is open, 0 otherwise. A client that does not fetch the row must send END_TRAN. A `SELECT` whose rows do not all fit in the first reply behaves the same way. Seen on 10.2, 11.0, 11.2 and 11.4.
 
 ---
 

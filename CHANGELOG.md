@@ -23,6 +23,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 
 ### Fixed
+- `query` of a `CALL` or `EVALUATE` statement returned no row. It now returns the one row
+  with the value.
+- With auto-commit on, `execute` of a `CALL` left its work uncommitted until a later
+  request, and lost it if the connection closed first. The clients now send a COMMIT when
+  the server reports an open transaction. A failed COMMIT is returned as the error of
+  `execute`.
 - `SET`, `MULTISET` and `SEQUENCE` columns were decoded as their element type, so a
   `SET(INT)` came back as one meaningless `INT` and could shift or break the rest of the
   row. They are now `Value::Collection` (#99).

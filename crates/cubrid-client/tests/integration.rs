@@ -1719,3 +1719,72 @@ fn test_object_values_round_trip() {
     assert_eq!(same.rows, [[object]]);
     client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
 }
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_call_and_evaluate_return_their_value() {
+    let mut client = Client::connect(&test_dsn()).expect("connect");
+    for (sql, expected) in [
+        ("EVALUATE 1 + 1", Value::Int(2)),
+        ("EVALUATE CAST('1.50' AS NUMERIC(5,2))", Value::from("1.50")),
+        ("EVALUATE NULL", Value::Null),
+        (
+            "CALL find_user('no such user') ON CLASS db_user",
+            Value::Null,
+        ),
+    ] {
+        let direct = client.query(sql, &[]).unwrap();
+        assert_eq!(direct.rows, [[expected.clone()]], "{sql}");
+        let mut stmt = client.prepare(sql).unwrap();
+        for _ in 0..2 {
+            let prepared = stmt.query_with(&mut client, &[]).unwrap();
+            assert_eq!(prepared.rows, [[expected.clone()]], "{sql}");
+        }
+        stmt.close(&mut client).unwrap();
+    }
+    let bound = client.query("EVALUATE ? + 1", &[Value::Int(41)]).unwrap();
+    assert_eq!(bound.rows, [[Value::Int(42)]]);
+
+    let user = "CALL find_user('public') ON CLASS db_user";
+    let user = client.query(user, &[]).unwrap();
+    assert!(matches!(user.rows[0][0], Value::Oid(_)), "{user:?}");
+}
+
+/// The server leaves a `CALL` uncommitted until its row is fetched, also with auto-commit
+/// on. `CALL add_user` is a write that every supported version has without a stored
+/// procedure server.
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_call_is_committed_in_auto_commit_mode() {
+    let mut other = Client::connect(&test_dsn()).expect("connect");
+    let find = "SELECT 1 FROM db_user WHERE name = UPPER(?)";
+    for mode in ["direct", "prepared", "query", "manual"] {
+        let user = format!("rs_call_{mode}");
+        let drop_user = format!("DROP USER {user}");
+        let _ = other.execute(&drop_user, &[]); // left by an interrupted run
+
+        let mut client = Client::connect(&test_dsn()).expect("connect");
+        let call = format!("CALL add_user('{user}', '') ON CLASS db_user");
+        match mode {
+            "query" => {
+                client.query(&call, &[]).unwrap();
+            }
+            "prepared" => {
+                let mut stmt = client.prepare(&call).unwrap();
+                stmt.execute(&mut client, &[]).unwrap();
+            }
+            _ => {
+                client.set_auto_commit(mode != "manual");
+                client.execute(&call, &[]).unwrap();
+            }
+        }
+        assert_eq!(client.in_transaction(), mode == "manual");
+        client.close().unwrap();
+
+        let found = other.query(find, &[Value::from(user.as_str())]).unwrap();
+        assert_eq!(found.len(), usize::from(mode != "manual"), "{mode}");
+        if mode != "manual" {
+            other.execute(&drop_user, &[]).unwrap();
+        }
+    }
+}
