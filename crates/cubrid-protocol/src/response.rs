@@ -27,13 +27,20 @@ fn checked_count(
     count: i32,
     min_item_bytes: usize,
 ) -> Result<usize, ProtocolError> {
+    checked_count_in(reader.remaining(), count, min_item_bytes)
+}
+
+fn checked_count_in(
+    available: usize,
+    count: i32,
+    min_item_bytes: usize,
+) -> Result<usize, ProtocolError> {
     usize::try_from(count)
         .ok()
-        .filter(|&n| n <= reader.remaining() / min_item_bytes)
+        .filter(|&n| n <= available / min_item_bytes)
         .ok_or_else(|| {
             ProtocolError::InvalidPacket(format!(
-                "element count {count} does not fit in {} bytes",
-                reader.remaining()
+                "element count {count} does not fit in {available} bytes"
             ))
         })
 }
@@ -172,6 +179,7 @@ fn parse_zone(
 /// `[u8 element type] [i32 count]`, then `[i32 size] [value]` for each element.
 fn parse_collection(
     reader: &mut PacketReader<'_>,
+    size: usize,
     kind: CollectionKind,
 ) -> Result<Value, ProtocolError> {
     let code = reader.parse_byte()?;
@@ -181,7 +189,11 @@ fn parse_collection(
         return Err(ProtocolError::UnsupportedType(code));
     }
     let count = reader.parse_int()?;
-    let count = checked_count(reader, count, SIZE_INT)?;
+    // The value's own size bounds the count too, because other values follow it.
+    let available = size
+        .saturating_sub(SIZE_BYTE + SIZE_INT)
+        .min(reader.remaining());
+    let count = checked_count_in(available, count, SIZE_INT)?;
     let mut elements = Vec::with_capacity(count);
     for _ in 0..count {
         elements.push(match usize::try_from(reader.parse_int()?) {
@@ -348,9 +360,9 @@ fn read_unchecked(
         }
         DataType::Null => Ok(Value::Null),
         DataType::Blob | DataType::Clob => parse_lob(reader),
-        DataType::Set => parse_collection(reader, CollectionKind::Set),
-        DataType::Multiset => parse_collection(reader, CollectionKind::Multiset),
-        DataType::Sequence => parse_collection(reader, CollectionKind::Sequence),
+        DataType::Set => parse_collection(reader, size, CollectionKind::Set),
+        DataType::Multiset => parse_collection(reader, size, CollectionKind::Multiset),
+        DataType::Sequence => parse_collection(reader, size, CollectionKind::Sequence),
         DataType::Object => Ok(Value::Oid(Oid {
             page: reader.parse_int()?,
             slot: reader.parse_short()?,
@@ -1605,6 +1617,18 @@ mod tests {
                 Collection::new(CollectionKind::Sequence, [Some(1), None]).into(),
                 Value::Collection(empty),
             ]
+        );
+    }
+
+    #[test]
+    fn a_collection_count_is_bounded_by_its_own_size() {
+        let hundred_elements = [8, 0, 0, 0, 100];
+        let next_value = [0; 400];
+        let error =
+            decode_row(&[(&[0xA0, 8], &hundred_elements), (&[8], &next_value)]).unwrap_err();
+        assert!(
+            error.to_string().contains("does not fit in 0 bytes"),
+            "{error}"
         );
     }
 
