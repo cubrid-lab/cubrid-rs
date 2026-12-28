@@ -240,7 +240,10 @@ impl Client {
         let resp = conn.recv_framed()?;
 
         let parsed = response::parse_prepare_and_execute(&resp, proto_version);
-        let result = self.keep_or_close(&resp, parsed)?;
+        let result = match self.keep_or_close(&resp, parsed) {
+            Ok(result) => result,
+            Err(error) => return Err(self.end_undecoded(&resp, error)),
+        };
         // Read this first: a lost reply to the cleanup below is not an error by itself.
         let uncommitted = self.auto_commit_is_pending();
         // Close the server-side query handle immediately
@@ -248,7 +251,7 @@ impl Client {
             self.close_query_handle(result.query_handle);
         }
         if uncommitted {
-            self.end_tran(TransactionType::Commit)?;
+            self.commit_pending()?;
         }
 
         let mut affected: u64 = 0;
@@ -296,7 +299,10 @@ impl Client {
         let resp = conn.recv_framed()?;
 
         let parsed = response::parse_prepare_and_execute(&resp, proto_version);
-        let result = self.keep_or_close(&resp, parsed)?;
+        let result = match self.keep_or_close(&resp, parsed) {
+            Ok(result) => result,
+            Err(error) => return Err(self.end_undecoded(&resp, error)),
+        };
 
         let query_handle = result.query_handle;
         let total_count = result.total_tuple_count;
@@ -323,10 +329,13 @@ impl Client {
         if query_handle > 0 {
             self.close_query_handle(query_handle);
         }
-        fetched?;
-        if uncommitted {
-            self.end_tran(TransactionType::Commit)?;
-        }
+        let committed = if uncommitted {
+            self.commit_pending()
+        } else {
+            Ok(())
+        };
+        // The error of the rows comes first; a failed COMMIT does not hide it.
+        fetched.and(committed)?;
 
         if let Some(result) = self.get_statement_result(stmt_type)? {
             return Ok(result);
@@ -561,6 +570,37 @@ impl Client {
         }
     }
 
+    /// Send the COMMIT that auto-commit still owes, see [`Self::auto_commit_is_pending`].
+    ///
+    /// A caller may return an earlier error instead of a failed COMMIT, so the failure is
+    /// also kept in `in_transaction`.
+    fn commit_pending(&mut self) -> Result<(), Error> {
+        let committed = self.end_tran(TransactionType::Commit);
+        self.in_transaction = committed.is_err();
+        committed
+    }
+
+    /// End the transaction of a statement whose reply cannot be decoded, and return that error.
+    ///
+    /// The statement ran, but its remaining rows are never fetched. Without this the server
+    /// would keep the transaction and its table locks until a later request, although
+    /// auto-commit is on. It is committed, as auto-commit does after the last row. The
+    /// server ends the transaction of a statement that it refused itself.
+    fn end_undecoded(&mut self, reply: &[u8], error: Error) -> Error {
+        if matches!(error, Error::Protocol(ProtocolError::ServerError { .. })) {
+            return error;
+        }
+        if let (Ok(conn), Ok(cas_info)) =
+            (self.conn_mut(), PacketReader::new(reply).parse_cas_info())
+        {
+            conn.set_cas_info(cas_info);
+            if self.auto_commit_is_pending() {
+                let _ = self.commit_pending();
+            }
+        }
+        error
+    }
+
     fn close_query_handle(&mut self, handle: i32) {
         // Never on a retired session: see `conn_mut`.
         if let Ok(conn) = self.conn_mut() {
@@ -593,8 +633,12 @@ impl Client {
             conn.send_framed(&req)?;
             let resp = conn.recv_framed()?;
 
-            let (fetch_result, new_cas_info) = response::parse_fetch(&resp, columns, stmt_type)?;
-            conn.set_cas_info(new_cas_info);
+            // Also when a row cannot be decoded: the caller must know whether the server
+            // has ended the transaction.
+            if let Ok(new_cas_info) = PacketReader::new(&resp).parse_cas_info() {
+                conn.set_cas_info(new_cas_info);
+            }
+            let (fetch_result, _) = response::parse_fetch(&resp, columns, stmt_type)?;
 
             if fetch_result.tuple_count == 0 {
                 break;
@@ -672,11 +716,17 @@ impl Statement {
         conn.send_framed(&req)?;
         let resp = conn.recv_framed()?;
 
-        let (result, new_cas_info) =
-            response::parse_execute(&resp, &self.columns, self.statement_type, proto_version)?;
-        conn.set_cas_info(new_cas_info);
+        let parsed =
+            response::parse_execute(&resp, &self.columns, self.statement_type, proto_version);
+        let result = match parsed {
+            Ok((result, new_cas_info)) => {
+                conn.set_cas_info(new_cas_info);
+                result
+            }
+            Err(error) => return Err(client.end_undecoded(&resp, error.into())),
+        };
         if client.auto_commit_is_pending() {
-            client.end_tran(TransactionType::Commit)?;
+            client.commit_pending()?;
         }
 
         let mut affected: u64 = 0;
@@ -739,27 +789,38 @@ impl Statement {
         conn.send_framed(&req)?;
         let resp = conn.recv_framed()?;
 
-        let (result, new_cas_info) =
-            response::parse_execute(&resp, &self.columns, self.statement_type, proto_version)?;
-        conn.set_cas_info(new_cas_info);
+        let parsed =
+            response::parse_execute(&resp, &self.columns, self.statement_type, proto_version);
+        let result = match parsed {
+            Ok((result, new_cas_info)) => {
+                conn.set_cas_info(new_cas_info);
+                result
+            }
+            Err(error) => return Err(client.end_undecoded(&resp, error.into())),
+        };
 
         let total_count = result.total_tuple_count;
         let mut all_rows = result.rows;
 
         // Fetch remaining rows
-        if self.statement_type.returns_rows() && (all_rows.len() as i32) < total_count {
+        let fetched = if self.statement_type.returns_rows() && (all_rows.len() as i32) < total_count
+        {
             client.fetch_remaining(
                 self.query_handle,
                 &self.columns,
                 self.statement_type,
                 total_count,
                 &mut all_rows,
-            )?;
-        }
-
-        if client.auto_commit_is_pending() {
-            client.end_tran(TransactionType::Commit)?;
-        }
+            )
+        } else {
+            Ok(())
+        };
+        let committed = if client.auto_commit_is_pending() {
+            client.commit_pending()
+        } else {
+            Ok(())
+        };
+        fetched.and(committed)?;
 
         if let Some(result) = client.get_statement_result(self.statement_type)? {
             return Ok(result);

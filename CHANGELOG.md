@@ -29,6 +29,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   request, and lost it if the connection closed first. The clients now send a COMMIT when
   the server reports an open transaction. A failed COMMIT is returned as the error of
   `execute`.
+- After a row that cannot be decoded, the server kept the transaction and its table locks
+  open until the next request on the session, although auto-commit was on. The clients now
+  send a COMMIT too and still return the decoding error. If that COMMIT fails,
+  `in_transaction()` returns `true` or the client is closed.
 - `SET`, `MULTISET` and `SEQUENCE` columns were decoded as their element type, so a
   `SET(INT)` came back as one meaningless `INT` and could shift or break the rest of the
   row. They are now `Value::Collection` (#99). A collection inside a collection, which a

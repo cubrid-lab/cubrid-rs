@@ -47,6 +47,14 @@ pub const NESTED: &str =
     000100000000010000000000010000000000000000000000010000000001150000000100000000000000\
     00000000000000000000fffffffe00000000000000010000000100000000000000000000001612000000\
     010000000d0800000001000000040000000101";
+/// PREPARE of the same statement, and EXECUTE of the prepared statement.
+pub const NESTED_PREPARED: &str =
+    "01fffffb00000001ffffffff15000000000000000001e012000000000000000000067b7b317d7d000000\
+    000100000000010000000000010000000000000000";
+pub const NESTED_EXECUTED: &str =
+    "00fffffb00000001000000000115000000010000000000000000000000000000000000fffffffe000000\
+    00000000010000000100000000000000000000001612000000010000000d080000000100000004000000\
+    0101";
 /// PREPARE of the same statement, with the end of its column description missing.
 pub const PREPARED_CUT_SHORT: &str =
     "01fffffb00000004ffffffff15000000000000000001e012000000000000000000067b7b317d7d0000";
@@ -62,8 +70,16 @@ pub const NESTED_SECOND_ROW: &str =
     "00fffffb00000000000000010000000200000000000000000000001612000000010000000d0800000001\
     000000040000000101";
 
+/// The same reply with a transaction still open. The server sends it like this when more
+/// rows remain to be fetched.
+pub fn in_transaction(reply: &str) -> String {
+    format!("01{}", &reply[2..])
+}
+
 /// Function codes of the requests that the tests expect.
 pub const END_TRAN: u8 = 1;
+/// Recorded for an END_TRAN that rolls back, so `END_TRAN` in a test means COMMIT.
+pub const ROLLED_BACK: u8 = 101;
 pub const PREPARE: u8 = 2;
 pub const EXECUTE: u8 = 3;
 pub const CLOSE_HANDLE: u8 = 6;
@@ -122,7 +138,11 @@ pub fn start(replies: &[&str]) -> Peer {
             if sock.read_exact(&mut body).is_err() || body[0] == 31 {
                 break; // 31 is CON_CLOSE
             }
-            codes.push(body[0]);
+            // The argument of END_TRAN follows the code and a length: 1 commits, 2 rolls back.
+            codes.push(match body[0] {
+                END_TRAN if body[5] != 1 => ROLLED_BACK,
+                code => code,
+            });
             let Some(reply) = replies.next() else { break };
             match body[0] {
                 // The handle follows CAS_INFO in the reply that opens it.
