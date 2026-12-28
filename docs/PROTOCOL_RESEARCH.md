@@ -436,7 +436,7 @@ The type of a collection column takes two bytes: `[0x80 | collection | charset] 
 [u8 element_type] [i32 count]  then for each element: [i32 size] [value]
 ```
 
-A `NULL` element has size `-1`. There is one element type for the whole value, and the server returns `NULL` for a collection with mixed element types.
+A `NULL` element has size `-1`. There is one element type for the whole value, and the server returns `NULL` for a collection with mixed element types. A column declared as plain `SEQUENCE` can hold collections; their element type is then 16, 17 or 18. These crates refuse such a value.
 
 To bind a collection, send `[u8 element_type]` and the elements without the count. The server refuses type 17 (`MULTISET`) with error -454, so a multiset is sent as `SEQUENCE`.
 
@@ -479,9 +479,18 @@ Cross-referencing with cubrid-go revealed the special handling: when all column 
 
 ### Implementation
 
-The type in front of the value has the same one- or two-byte form as in the column metadata. Current servers send two bytes, for example `0x80 0x08` for an `INT`.
+The type in front of the value has the same one- or two-byte form as in the column metadata. The form depends on the protocol version that the client announces in the broker handshake, not on the server version or the statement:
 
-The same applies to a `SELECT` whose column is a bound value, such as `SELECT ?`: the column type is 0 and every value carries its own type. `EVALUATE` does the same.
+| Announced version | `INT` 2 in a column of type 0 |
+|:---|:---|
+| 5 and 6 | `08` `00 00 00 02` |
+| 7, 8 and 12 | `85 08` `00 00 00 02` (the low bits of the first byte are the charset; 10.2 sent `83 08`) |
+
+This was recorded on 10.2, 11.0, 11.2 and 11.4. These crates announce 7, so they receive two bytes.
+
+The same applies to a `SELECT` whose column is a bound value (`SELECT ?`) or an expression whose type depends on one (`id + ?`, `SUM(id * ?)`, `COALESCE(id, ?)`): the column type is 0 and every value that is not `NULL` carries its own type. `EVALUATE` does the same. Other expressions with a bound value have a normal column type and no type in front of the value, for example `id = ?`, `CONCAT(v, ?)` and `CAST(? AS INT)`. `NULL` is size `-1` in both cases.
+
+JSON is an exception. `EVALUATE JSON_OBJECT('a', 1)` announces type 0, but the value is the bare text `{"a":1}` with no type in front of it. No JSON text starts with a byte that is a type code (0 to 32) or has the bit `0x80`, so it cannot be mistaken for a typed value. These crates return an error for it.
 
 ### The row must be fetched, and that commits it
 

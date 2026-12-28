@@ -21,7 +21,7 @@ in-process peers.
 
 ## Not implemented or not verified
 
-- LOB, collection and OID APIs: these values are returned as raw bytes.
+- Reading or writing LOB content through a locator, and collections inside collections.
 - A `Transaction` or borrowed `Statement` type; `Drop` does not close a statement.
 - Brokers that redirect to another port (untested on all platforms).
 - CUBRID versions other than 11.0, 11.2 and 11.4.

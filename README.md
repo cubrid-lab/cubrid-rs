@@ -243,9 +243,9 @@ other variants as the type of the same name.
 | `DATETIMETZ`, `DATETIMELTZ` | `DatetimeTz { zone, .. }` | bound as text |
 | `BIT`, `VARBIT` | `Bytes` | |
 | `BLOB`, `CLOB` | `Lob { kind, size, locator }` | a reference; read the content in SQL with `BLOB_TO_BIT` or `CLOB_TO_CHAR` |
-| `SET`, `MULTISET`, `SEQUENCE` | `Collection { kind, element_type, elements }` | the server returns `NULL` for a collection with mixed element types |
+| `SET`, `MULTISET`, `SEQUENCE` | `Collection { kind, element_type, elements }` | the server returns `NULL` for a collection with mixed element types; a collection inside a collection, which a plain `SEQUENCE` column can store, is an error for the whole query |
 | `OBJECT` | `Oid { page, slot, volume }` | |
-| none, as in `SELECT ?` | the type of the bound value | the column reports `Null` |
+| none, as in `SELECT ?` or `SELECT id + ?` | the type of the value | the column reports `Null` |
 
 ## Architecture
 

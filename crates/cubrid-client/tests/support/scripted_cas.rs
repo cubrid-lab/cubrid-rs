@@ -1,6 +1,9 @@
 //! An in-process CAS peer that sends given replies and records the requests. Shared by the
 //! sync and Tokio suites, so both clients face the same bytes.
 
+// Each suite uses only some of the replies and function codes.
+#![allow(dead_code)]
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -29,6 +32,27 @@ pub const DONE_IN_TRANSACTION: &str = "01fffffb00000000";
 pub const DONE: &str = "00fffffb00000000";
 /// COMMIT refused: `[negative reply code] [error code] [message]`.
 pub const COMMIT_REFUSED: &str = "00fffffbfffffffeffffffbc6e6f00";
+/// PREPARE_AND_EXECUTE of `SELECT SEQUENCE{SEQUENCE{1}}`. The row holds a collection inside
+/// a collection, which the decoder refuses.
+pub const NESTED: &str =
+    "00fffffb00000004ffffffff15000000000000000001e012000000000000000000067b7b317d7d000000\
+    000100000000010000000000010000000000000000000000010000000001150000000100000000000000\
+    00000000000000000000fffffffe00000000000000010000000100000000000000000000001612000000\
+    010000000d0800000001000000040000000101";
+/// PREPARE of the same statement, with the end of its column description missing.
+pub const PREPARED_CUT_SHORT: &str =
+    "01fffffb00000004ffffffff15000000000000000001e012000000000000000000067b7b317d7d0000";
+/// PREPARE_AND_EXECUTE of `SELECT s FROM t ORDER BY id` with the rows `{1}` and `{{1}}`. The
+/// recorded reply held both. Here the second row was moved to a FETCH reply, as the server
+/// does for a result that is too large for one reply.
+pub const FIRST_ROW: &str =
+    "00fffffb00000005ffffffff15000000000000000001e500000000000000000000027300000000010000\
+    0000116462612e72735f70726f62655f3131380000000000054e554c4c00000000000000000000000200\
+    0000000115000000020000000000000000000000000000000000fffffffe000000000000000100000001\
+    00000000000000000000000d08000000010000000400000001";
+pub const NESTED_SECOND_ROW: &str =
+    "00fffffb00000000000000010000000200000000000000000000001612000000010000000d0800000001\
+    000000040000000101";
 
 /// Function codes of the requests that the tests expect.
 pub const END_TRAN: u8 = 1;
@@ -49,7 +73,7 @@ impl Peer {
     pub fn requests(self) -> Vec<u8> {
         self.requests
             .recv_timeout(Duration::from_secs(5))
-            .expect("the client closes the socket")
+            .expect("the client closes the socket, and only the handle that is open")
     }
 }
 
@@ -83,6 +107,7 @@ pub fn start(replies: &[&str]) -> Peer {
         let mut codes = Vec::new();
         let mut replies = replies.into_iter();
         let mut head = [0; 8];
+        let mut open_handle = Vec::new();
         while sock.read_exact(&mut head).is_ok() {
             let length = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
             let mut body = vec![0; length as usize];
@@ -91,6 +116,13 @@ pub fn start(replies: &[&str]) -> Peer {
             }
             codes.push(body[0]);
             let Some(reply) = replies.next() else { break };
+            match body[0] {
+                // The handle follows CAS_INFO in the reply that opens it.
+                PREPARE | PREPARE_AND_EXECUTE => open_handle = reply[4..8].to_vec(),
+                // It is the first argument, after the function code and a length.
+                CLOSE_HANDLE => assert_eq!(body[5..9], open_handle),
+                _ => {}
+            }
             let length = (reply.len() - 4) as u32;
             sock.write_all(&length.to_be_bytes()).unwrap();
             sock.write_all(&reply).unwrap();

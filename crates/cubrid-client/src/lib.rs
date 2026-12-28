@@ -48,6 +48,7 @@ pub mod tls;
 
 pub use dsn::Dsn;
 
+use cubrid_protocol::codec::PacketReader;
 use cubrid_protocol::constants::*;
 use cubrid_protocol::handshake;
 use cubrid_protocol::request;
@@ -238,8 +239,8 @@ impl Client {
         conn.send_framed(&req)?;
         let resp = conn.recv_framed()?;
 
-        let (result, new_cas_info) = response::parse_prepare_and_execute(&resp, proto_version)?;
-        conn.set_cas_info(new_cas_info);
+        let parsed = response::parse_prepare_and_execute(&resp, proto_version);
+        let result = self.keep_or_close(&resp, parsed)?;
         // Read this first: a lost reply to the cleanup below is not an error by itself.
         let uncommitted = self.auto_commit_is_pending();
         // Close the server-side query handle immediately
@@ -294,8 +295,8 @@ impl Client {
         conn.send_framed(&req)?;
         let resp = conn.recv_framed()?;
 
-        let (result, new_cas_info) = response::parse_prepare_and_execute(&resp, proto_version)?;
-        conn.set_cas_info(new_cas_info);
+        let parsed = response::parse_prepare_and_execute(&resp, proto_version);
+        let result = self.keep_or_close(&resp, parsed)?;
 
         let query_handle = result.query_handle;
         let total_count = result.total_tuple_count;
@@ -304,22 +305,25 @@ impl Client {
         let mut all_rows = result.rows;
 
         // Fetch remaining rows if needed
-        if stmt_type.returns_rows() && (all_rows.len() as i32) < total_count {
+        let fetched = if stmt_type.returns_rows() && (all_rows.len() as i32) < total_count {
             self.fetch_remaining(
                 query_handle,
                 &columns,
                 stmt_type,
                 total_count,
                 &mut all_rows,
-            )?;
-        }
+            )
+        } else {
+            Ok(())
+        };
 
         // Read this first: a lost reply to the cleanup below is not an error by itself.
         let uncommitted = self.auto_commit_is_pending();
-        // Close handle
+        // Close handle, also when a row could not be fetched or decoded
         if query_handle > 0 {
             self.close_query_handle(query_handle);
         }
+        fetched?;
         if uncommitted {
             self.end_tran(TransactionType::Commit)?;
         }
@@ -391,8 +395,8 @@ impl Client {
         conn.send_framed(&req)?;
         let resp = conn.recv_framed()?;
 
-        let (result, new_cas_info) = response::parse_prepare(&resp)?;
-        conn.set_cas_info(new_cas_info);
+        let parsed = response::parse_prepare(&resp);
+        let result = self.keep_or_close(&resp, parsed)?;
 
         Ok(Statement {
             query_handle: result.query_handle,
@@ -526,6 +530,35 @@ impl Client {
                 .conn
                 .as_ref()
                 .is_some_and(|conn| transaction_is_open(&conn.cas_info()))
+    }
+
+    /// Take the parsed reply to PREPARE or PREPARE_AND_EXECUTE.
+    ///
+    /// The server has opened a query handle even if the rest of its reply cannot be decoded.
+    /// Close it before returning that error: the server ends a session that leaves too many
+    /// handles open.
+    fn keep_or_close<T>(
+        &mut self,
+        reply: &[u8],
+        parsed: Result<(T, [u8; SIZE_CAS_INFO]), ProtocolError>,
+    ) -> Result<T, Error> {
+        match parsed {
+            Ok((result, cas_info)) => {
+                self.conn_mut()?.set_cas_info(cas_info);
+                Ok(result)
+            }
+            Err(error) => {
+                let mut reader = PacketReader::new(reply);
+                if let (Ok(cas_info), Ok(handle)) = (reader.parse_cas_info(), reader.parse_int()) {
+                    // The server's own error has a negative number here.
+                    if handle > 0 {
+                        self.conn_mut()?.set_cas_info(cas_info);
+                        self.close_query_handle(handle);
+                    }
+                }
+                Err(error.into())
+            }
+        }
     }
 
     fn close_query_handle(&mut self, handle: i32) {
@@ -819,8 +852,6 @@ impl IntoIterator for QueryResult {
 
 /// Parse a simple response that only contains CAS_INFO + response_code.
 fn parse_simple_response(data: &[u8]) -> Result<[u8; SIZE_CAS_INFO], Error> {
-    use cubrid_protocol::codec::PacketReader;
-
     let mut reader = PacketReader::new(data);
     let cas_info = reader.parse_cas_info()?;
     let code = reader.parse_int()?;
