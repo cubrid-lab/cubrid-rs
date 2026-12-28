@@ -1,14 +1,45 @@
 //! An in-process CAS peer that sends given replies and records the requests. Shared by the
 //! sync and Tokio suites, so both clients face the same bytes.
 
+// Each suite uses only some of the replies and function codes.
+#![allow(dead_code)]
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-/// Replies recorded from CUBRID 11.4.7, starting at CAS_INFO.
+/// Replies recorded from CUBRID 11.4.7, starting at CAS_INFO. The first byte is 1 while a
+/// transaction is open on the session.
 ///
+/// PREPARE_AND_EXECUTE of `EVALUATE 1.50`: one row, one column without a type. The server
+/// does not send the row here, and does not commit, although auto-commit is on.
+pub const EVALUATED: &str = "01fffffb00000001ffffffff0e0000000000000000018500000000000000000000\
+    010000000001000000000100000000000100000000000000000000000100000000010e00000001000000000000\
+    0000000000000000000000fffffffe";
+/// FETCH of its row. The value carries its own type, NUMERIC. The server has now committed.
+pub const EVALUATED_ROW: &str =
+    "00fffffb0000000000000001000000010000000000000000000000078507312e35300001";
+/// PREPARE of the same statement.
+pub const PREPARED: &str = "01fffffb00000001ffffffff0e00000000000000000185000000000000000000000\
+    1000000000100000000010000000000010000000000000000";
+/// EXECUTE of the prepared statement: the end of `EVALUATED`, from the row count on.
+pub const EXECUTED: &str =
+    "01fffffb0000000100000000010e000000010000000000000000000000000000000000fffffffe";
+/// The same two replies for `EVALUATE JSON_OBJECT('a', 1)`. The server sends the JSON text
+/// without a type, so the value cannot be decoded. It has committed here too.
+pub const EVALUATED_JSON: &str =
+    "01fffffb00000007ffffffff0e0000000000000000018500000000000000000000010000000001000000\
+    000100000000000100000000000000000000000100000000010e00000001000000000000000000000000\
+    0000000000fffffffe";
+pub const EVALUATED_JSON_ROW: &str =
+    "00fffffb0000000000000001000000010000000000000000000000087b2261223a317d0001";
+/// Success of a request that returns nothing, with a transaction open and without.
+pub const DONE_IN_TRANSACTION: &str = "01fffffb00000000";
+pub const DONE: &str = "00fffffb00000000";
+/// COMMIT refused: `[negative reply code] [error code] [message]`.
+pub const COMMIT_REFUSED: &str = "00fffffbfffffffeffffffbc6e6f00";
 /// PREPARE_AND_EXECUTE of `SELECT SEQUENCE{SEQUENCE{1}}`. The row holds a collection inside
 /// a collection, which the decoder refuses.
 pub const NESTED: &str =
@@ -30,12 +61,11 @@ pub const FIRST_ROW: &str =
 pub const NESTED_SECOND_ROW: &str =
     "00fffffb00000000000000010000000200000000000000000000001612000000010000000d0800000001\
     000000040000000101";
-/// Success of a request that returns nothing.
-pub const DONE: &str = "00fffffb00000000";
 
 /// Function codes of the requests that the tests expect.
 pub const END_TRAN: u8 = 1;
 pub const PREPARE: u8 = 2;
+pub const EXECUTE: u8 = 3;
 pub const CLOSE_HANDLE: u8 = 6;
 pub const FETCH: u8 = 8;
 pub const PREPARE_AND_EXECUTE: u8 = 41;

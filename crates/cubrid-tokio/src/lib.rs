@@ -257,9 +257,14 @@ impl Client {
         let parsed = response::parse_prepare_and_execute(&resp, proto_version);
         let result = self.keep_or_close(&resp, parsed).await?;
 
+        // Read this first: a lost reply to the cleanup below is not an error by itself.
+        let uncommitted = self.auto_commit_is_pending();
         // Close the server-side query handle immediately
         if result.query_handle > 0 {
             self.close_query_handle(result.query_handle).await;
+        }
+        if uncommitted {
+            self.end_tran(TransactionType::Commit).await?;
         }
 
         let mut affected: u64 = 0;
@@ -318,7 +323,7 @@ impl Client {
         let mut all_rows = result.rows;
 
         // Fetch remaining rows if needed
-        let fetched = if stmt_type.is_select() && (all_rows.len() as i32) < total_count {
+        let fetched = if stmt_type.returns_rows() && (all_rows.len() as i32) < total_count {
             self.fetch_remaining(
                 query_handle,
                 &columns,
@@ -331,11 +336,16 @@ impl Client {
             Ok(())
         };
 
+        // Read this first: a lost reply to the cleanup below is not an error by itself.
+        let uncommitted = self.auto_commit_is_pending();
         // Close handle, also when a row could not be fetched or decoded
         if query_handle > 0 {
             self.close_query_handle(query_handle).await;
         }
         fetched?;
+        if uncommitted {
+            self.end_tran(TransactionType::Commit).await?;
+        }
 
         if let Some(result) = self.get_statement_result(stmt_type).await? {
             return Ok(result);
@@ -510,6 +520,19 @@ impl Client {
         Ok(())
     }
 
+    /// Whether the server left the last statement uncommitted although auto-commit is on.
+    ///
+    /// The server commits a statement with rows when the last row is fetched. `execute` does
+    /// not fetch, so the work of a `CALL` would stay open until a later request, and be
+    /// lost if the connection closed first. The caller must commit it.
+    fn auto_commit_is_pending(&self) -> bool {
+        self.auto_commit
+            && self
+                .conn
+                .as_ref()
+                .is_some_and(|conn| transaction_is_open(&conn.cas_info()))
+    }
+
     /// Take the parsed reply to PREPARE or PREPARE_AND_EXECUTE.
     ///
     /// The server has opened a query handle even if the rest of its reply cannot be decoded.
@@ -644,6 +667,9 @@ impl Statement {
         let (result, new_cas_info) =
             response::parse_execute(&resp, &self.columns, self.statement_type, proto_version)?;
         conn.set_cas_info(new_cas_info);
+        if client.auto_commit_is_pending() {
+            client.end_tran(TransactionType::Commit).await?;
+        }
 
         let mut affected: u64 = 0;
         for info in &result.result_infos {
@@ -686,7 +712,7 @@ impl Statement {
         let mut all_rows = result.rows;
 
         // Fetch remaining rows
-        if self.statement_type.is_select() && (all_rows.len() as i32) < total_count {
+        if self.statement_type.returns_rows() && (all_rows.len() as i32) < total_count {
             client
                 .fetch_remaining(
                     self.query_handle,
@@ -696,6 +722,10 @@ impl Statement {
                     &mut all_rows,
                 )
                 .await?;
+        }
+
+        if client.auto_commit_is_pending() {
+            client.end_tran(TransactionType::Commit).await?;
         }
 
         if let Some(result) = client.get_statement_result(self.statement_type).await? {

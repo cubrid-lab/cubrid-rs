@@ -74,7 +74,7 @@ CUBRID_TLS_URL='cubrid://dba:@localhost:33115/testdb?ssl=true&ssl_ca=/tmp/cubrid
 | `cubrid-client/tests/integration.rs` | blocking transport against a server | `CUBRID_TEST_URL` |
 | `cubrid-tokio/tests/integration.rs` | Tokio transport against a server | `CUBRID_TEST_URL` |
 | `cubrid-pool/tests/integration.rs` | lease, reset and capacity behaviour | `CUBRID_DSN` |
-| `*/tests/{deadline,replay,tls,undecodable}.rs` | the same offline peer against each client | nothing |
+| `*/tests/{call,deadline,replay,tls,undecodable}.rs` | the same offline peer against each client | nothing |
 
 The sync and Tokio suites deliberately repeat scenarios: they exercise different
 code. Share only what must be identical for both, namely the offline peers under

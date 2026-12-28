@@ -21,6 +21,14 @@ pub const CAS_VERSION: u8 = CAS_PROTO_INDICATOR | CAS_PROTOCOL_VERSION;
 /// Size of the CAS info header in framed packets (4 bytes).
 pub const SIZE_CAS_INFO: usize = 4;
 
+/// Whether the `CAS_INFO` of a reply says that a transaction is open on the session.
+///
+/// The server does not commit every statement that was sent with the auto-commit flag. It
+/// commits one with rows (`SELECT`, `CALL`, `EVALUATE`) after the last row was fetched.
+pub fn transaction_is_open(cas_info: &[u8; SIZE_CAS_INFO]) -> bool {
+    cas_info[0] == 1
+}
+
 /// Size of the data length prefix in framed packets (4 bytes).
 pub const SIZE_DATA_LENGTH: usize = 4;
 
@@ -359,6 +367,15 @@ impl StatementType {
         self == Self::Select
     }
 
+    /// Whether the statement returns rows, which a query must fetch. `CALL` and `EVALUATE`
+    /// return one row with one value, and the server sends it only in reply to a FETCH.
+    pub fn returns_rows(self) -> bool {
+        matches!(
+            self,
+            Self::Select | Self::Call | Self::CallSP | Self::Evaluate
+        )
+    }
+
     /// Check if this is a stored procedure call.
     pub fn is_call(self) -> bool {
         matches!(self, Self::Call | Self::CallSP)
@@ -533,6 +550,20 @@ mod tests {
         assert!(!StatementType::Update.is_select());
         assert!(!StatementType::Delete.is_select());
         assert!(!StatementType::Call.is_select());
+    }
+
+    #[test]
+    fn test_statement_type_returns_rows() {
+        for code in 0..=u8::MAX {
+            let expected = matches!(code, 14 | 21 | 24 | 0x7E);
+            assert_eq!(StatementType::from_u8(code).returns_rows(), expected);
+        }
+    }
+
+    #[test]
+    fn test_transaction_is_open() {
+        assert!(transaction_is_open(&[1, 255, 255, 251]));
+        assert!(!transaction_is_open(&[0, 255, 255, 251]));
     }
 
     #[test]

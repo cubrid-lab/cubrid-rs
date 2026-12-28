@@ -161,7 +161,7 @@ flowchart LR
 ```
 
 - **DATA_LENGTH**: 4-byte big-endian unsigned integer. Length of the PAYLOAD only (does not include the 8-byte header).
-- **CAS_INFO**: 4-byte opaque token received from the server during connection. Must be echoed back verbatim on every request.
+- **CAS_INFO**: 4-byte opaque token received from the server during connection. Every reply carries it, and its first byte is 1 while a transaction is open (section 11). Must be echoed back verbatim on every request.
 - **PAYLOAD**: Function-code-specific binary data.
 
 ### Request Payload Structure
@@ -488,9 +488,15 @@ The type in front of the value has the same one- or two-byte form as in the colu
 
 This was recorded on 10.2, 11.0, 11.2 and 11.4. These crates announce 7, so they receive two bytes.
 
-The same applies to a `SELECT` whose column is a bound value (`SELECT ?`) or an expression whose type depends on one (`id + ?`, `SUM(id * ?)`, `COALESCE(id, ?)`): the column type is 0 and every value that is not `NULL` carries its own type. Other expressions with a bound value have a normal column type and no type in front of the value, for example `id = ?`, `CONCAT(v, ?)` and `CAST(? AS INT)`. `NULL` is size `-1` in both cases.
+The same applies to a `SELECT` whose column is a bound value (`SELECT ?`) or an expression whose type depends on one (`id + ?`, `SUM(id * ?)`, `COALESCE(id, ?)`): the column type is 0 and every value that is not `NULL` carries its own type. `EVALUATE` does the same. Other expressions with a bound value have a normal column type and no type in front of the value, for example `id = ?`, `CONCAT(v, ?)` and `CAST(? AS INT)`. `NULL` is size `-1` in both cases.
 
 JSON is an exception. `EVALUATE JSON_OBJECT('a', 1)` announces type 0, but the value is the bare text `{"a":1}` with no type in front of it. No JSON text starts with a byte that is a type code (0 to 32) or has the bit `0x80`, so it cannot be mistaken for a typed value. These crates return an error for it.
+
+### The row must be fetched, and that commits it
+
+The reply to EXECUTE of a `CALL` or an `EVALUATE` announces one row but does not contain it. A separate FETCH returns it.
+
+In auto-commit mode the server commits such a statement in reply to that FETCH, not to EXECUTE. Closing the handle does not commit it, and closing the connection rolls it back. The first byte of CAS_INFO in every reply tells which it is: 1 while a transaction is open, 0 otherwise. A client that does not fetch the row must send END_TRAN. A `SELECT` whose rows do not all fit in the first reply behaves the same way. Seen on 10.2, 11.0, 11.2 and 11.4.
 
 ---
 
