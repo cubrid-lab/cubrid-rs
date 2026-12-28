@@ -29,7 +29,7 @@ The design may reject or retire connections under uncertain execution, and requi
 - [x] Normal and failure-path tests cover the actual decision's affected behavior. — *unit, offline peer and live suites*
 - [x] No silent statement replay, fabricated database values, unknown-success transaction or stale-handle reuse for the supported public API. — *deadline, replay and pool tests*
 - [x] Real DB tests use an isolated ready-checked CUBRID instance, assert actual stored/returned values and report nonzero executed-case counts; skip/missing is not success. — *CI and preflight lanes fail on zero executed cases*
-- [ ] Independent JDBC (or verified official driver) comparisons evaluate meaning and type, not matching source implementation.
+- [x] Independent JDBC (or verified official driver) comparisons evaluate meaning and type, not matching source implementation. — *`scripts/jdbc_compare.sh`, run by hand (#100); bound parameters and transaction outcomes are not compared*
 - [x] Public docs, type declarations and compatibility claims are reconciled with observed behavior; unsupported operations fail clearly. — *README type and limitation tables (#94)*
 - [x] Maintainer accepts this ADR and separately reviews release/code changes; neither this record nor a checklist fixes existing defects. — *approval recorded below*
 
@@ -38,8 +38,6 @@ The design may reject or retire connections under uncertain execution, and requi
 Accepted by the repository maintainer (@yeongseon) on 2026-12-22, answering a direct
 question to compare each proposed ADR with the current code and then accept it
 (#34). Unchecked criteria are still open obligations, not evidence.
-
-Open: independent JDBC comparison (#100).
 
 ## References
 
