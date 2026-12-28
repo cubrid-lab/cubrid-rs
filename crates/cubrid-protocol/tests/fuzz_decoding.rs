@@ -54,12 +54,29 @@ fn value_width(data_type: DataType) -> usize {
         DataType::Bigint | DataType::Double | DataType::Monetary => 8,
         DataType::Timestamp => 12,
         DataType::Datetime => 14,
+        DataType::Object => 8,
+        // Element type, count and one empty element.
+        DataType::Set | DataType::Multiset | DataType::Sequence => 9,
+        // Type, content size, locator size and a one-byte locator.
+        DataType::Blob | DataType::Clob => 17,
         _ => 3,
     }
 }
 
 fn column_meta(w: &mut PacketWriter, data_type: DataType) {
-    w.write_byte(data_type as u8);
+    // The two-byte form that current servers send.
+    let collection = match data_type {
+        DataType::Set => 0x20,
+        DataType::Multiset => 0x40,
+        DataType::Sequence => 0x60,
+        _ => 0,
+    };
+    w.write_byte(0x80 | collection);
+    w.write_byte(if collection == 0 {
+        data_type as u8
+    } else {
+        DataType::Int as u8
+    });
     w.write_short(0);
     w.write_int(10);
     for name in ["c", "c", "t"] {
@@ -84,8 +101,20 @@ fn rows(w: &mut PacketWriter, call: bool) {
                 data_type as u8
             });
         }
-        // Zero bytes are valid for every numeric, temporal and string type.
-        w.write_filler(width);
+        match data_type {
+            DataType::Set | DataType::Multiset | DataType::Sequence => {
+                w.write_byte(DataType::Int as u8);
+                w.write_int(1);
+                w.write_int(0);
+            }
+            DataType::Blob | DataType::Clob => {
+                w.write_int(if data_type == DataType::Blob { 33 } else { 34 });
+                w.write_long(0);
+                w.write_null_term_string("");
+            }
+            // Zero bytes are valid for every numeric, temporal and string type.
+            _ => w.write_filler(width),
+        }
     }
 }
 

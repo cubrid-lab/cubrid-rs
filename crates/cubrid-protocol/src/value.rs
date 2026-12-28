@@ -1,9 +1,11 @@
 //! Value type for representing CUBRID data values.
 //!
 //! [`Value`] is the Rust representation of a CUBRID column value or bind
-//! parameter.  It covers all the scalar types the CAS wire protocol supports.
+//! parameter.
 
 use std::fmt;
+
+use crate::constants::DataType;
 
 /// A CUBRID data value.
 ///
@@ -28,7 +30,7 @@ pub enum Value {
     Double(f64),
     /// Character string (`CHAR`, `VARCHAR`, `STRING`, `NCHAR`, `VARNCHAR`, `NUMERIC`, `ENUM`).
     String(String),
-    /// Raw byte buffer (`BIT`, `VARBIT`, `BLOB`, `CLOB`).
+    /// Raw byte buffer (`BIT`, `VARBIT`).
     Bytes(Vec<u8>),
     /// Date value (year, month, day).
     Date {
@@ -118,9 +120,132 @@ pub enum Value {
         /// The fields above are the wall-clock time in this zone.
         zone: String,
     },
+    /// `SET`, `MULTISET` or `SEQUENCE` value.
+    Collection(Collection),
+    /// `BLOB` or `CLOB` value: where the content is, not the content.
+    Lob(Lob),
+    /// `OBJECT` value.
+    Oid(Oid),
+}
+
+/// The three collection types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CollectionKind {
+    /// No order, no duplicates.
+    Set,
+    /// No order, duplicates allowed.
+    Multiset,
+    /// Ordered, duplicates allowed. `LIST` is another name for it.
+    Sequence,
+}
+
+/// A `SET`, `MULTISET` or `SEQUENCE` value.
+///
+/// Elements are in the order in which the server sent them, which has a meaning only for
+/// [`CollectionKind::Sequence`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Collection {
+    /// Which of the collection types it is.
+    pub kind: CollectionKind,
+    /// The type that the server reported for the elements, [`DataType::Null`] when it
+    /// reported none.
+    pub element_type: DataType,
+    /// The elements. All that are not [`Value::Null`] have the same type.
+    pub elements: Vec<Value>,
+}
+
+impl Collection {
+    /// A collection to bind as a parameter.
+    ///
+    /// Elements other than `NULL` must be of the same variant. Binding checks this, and the
+    /// server converts them to the element type of the column.
+    pub fn new(kind: CollectionKind, elements: impl IntoIterator<Item = impl Into<Value>>) -> Self {
+        let elements: Vec<Value> = elements.into_iter().map(Into::into).collect();
+        let element_type = elements
+            .iter()
+            .find(|v| !v.is_null())
+            .map_or(DataType::Null, Value::wire_type);
+        Self {
+            kind,
+            element_type,
+            elements,
+        }
+    }
+}
+
+/// The two LOB types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LobKind {
+    /// Binary content.
+    Blob,
+    /// Character content.
+    Clob,
+}
+
+/// A reference to `BLOB` or `CLOB` content that the server stores in a file.
+///
+/// This driver does not read or write the content. Convert it in SQL instead, with
+/// `BLOB_TO_BIT`, `CLOB_TO_CHAR`, `BIT_TO_BLOB` and `CHAR_TO_CLOB`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Lob {
+    /// Which of the LOB types it is.
+    pub kind: LobKind,
+    /// Size of the content in bytes.
+    pub size: i64,
+    /// The server's name for the file.
+    pub locator: String,
+}
+
+/// The address of an object, as a value of an `OBJECT` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Oid {
+    /// Page number.
+    pub page: i32,
+    /// Slot in the page.
+    pub slot: i16,
+    /// Volume number.
+    pub volume: i16,
+}
+
+impl fmt::Display for Oid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "@{}|{}|{}", self.page, self.slot, self.volume)
+    }
 }
 
 impl Value {
+    /// The type that this value has when it is bound.
+    pub(crate) fn wire_type(&self) -> DataType {
+        match self {
+            Self::Null => DataType::Null,
+            Self::Bool(_) | Self::Short(_) => DataType::Short,
+            Self::Int(_) => DataType::Int,
+            Self::Long(_) => DataType::Bigint,
+            Self::Float(_) => DataType::Float,
+            Self::Double(_) => DataType::Double,
+            // The server converts zoned text to the zoned type of the column.
+            Self::String(_) | Self::TimestampTz { .. } | Self::DatetimeTz { .. } => {
+                DataType::String
+            }
+            Self::Bytes(_) => DataType::VarBit,
+            Self::Date { .. } => DataType::Date,
+            Self::Time { .. } => DataType::Time,
+            Self::Timestamp { .. } => DataType::Timestamp,
+            Self::Datetime { .. } => DataType::Datetime,
+            Self::Collection(v) => match v.kind {
+                CollectionKind::Set => DataType::Set,
+                // The server refuses to bind a `MULTISET` (error -454, seen on 10.2 to
+                // 11.4). It converts a `SEQUENCE` and keeps duplicates.
+                CollectionKind::Multiset | CollectionKind::Sequence => DataType::Sequence,
+            },
+            Self::Lob(v) => match v.kind {
+                LobKind::Blob => DataType::Blob,
+                LobKind::Clob => DataType::Clob,
+            },
+            Self::Oid(_) => DataType::Object,
+        }
+    }
+
     /// Returns `true` if this value is [`Value::Null`].
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
@@ -229,6 +354,16 @@ impl fmt::Display for Value {
                 f,
                 "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{ms:03} {zone}"
             ),
+            Self::Collection(v) => {
+                write!(f, "{{")?;
+                for (i, element) in v.elements.iter().enumerate() {
+                    let separator = if i == 0 { "" } else { ", " };
+                    write!(f, "{separator}{element}")?;
+                }
+                write!(f, "}}")
+            }
+            Self::Lob(v) => write!(f, "<{} {} bytes>", self.wire_type().type_name(), v.size),
+            Self::Oid(v) => write!(f, "{v}"),
         }
     }
 }
@@ -288,6 +423,24 @@ impl From<&str> for Value {
 impl From<Vec<u8>> for Value {
     fn from(v: Vec<u8>) -> Self {
         Self::Bytes(v)
+    }
+}
+
+impl From<Collection> for Value {
+    fn from(v: Collection) -> Self {
+        Self::Collection(v)
+    }
+}
+
+impl From<Lob> for Value {
+    fn from(v: Lob) -> Self {
+        Self::Lob(v)
+    }
+}
+
+impl From<Oid> for Value {
+    fn from(v: Oid) -> Self {
+        Self::Oid(v)
     }
 }
 
@@ -588,5 +741,23 @@ mod tests {
     fn test_as_f64_float() {
         let v = Value::Float(1.0);
         assert!((v.as_f64().unwrap() - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_reference_and_collection_display() {
+        let set = Value::from(Collection::new(CollectionKind::Set, [Some(1), None]));
+        assert_eq!(set.to_string(), "{1, NULL}");
+        let lob = Lob {
+            kind: LobKind::Blob,
+            size: 2,
+            locator: "file:a".to_string(),
+        };
+        assert_eq!(Value::from(lob).to_string(), "<BLOB 2 bytes>");
+        let oid = Oid {
+            page: 4289,
+            slot: 2,
+            volume: 0,
+        };
+        assert_eq!(Value::from(oid).to_string(), "@4289|2|0");
     }
 }

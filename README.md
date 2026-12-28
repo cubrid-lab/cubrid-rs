@@ -210,8 +210,8 @@ compiler) and `webpki-roots`; it links no CUBRID library.
 Result cells and parameters are `cubrid_protocol::value::Value`. The table shows
 how **results** are decoded. Parameters are bound by variant, not by the original
 column type: `Bool` as `SMALLINT`, `String` (including `NUMERIC` text) as `STRING`,
-`Bytes` (including a decoded `CLOB` or collection) as `VARBIT`, and the other
-variants as the type of the same name.
+`Bytes` as `VARBIT`, a `MULTISET` as `SEQUENCE`, which the server converts, and the
+other variants as the type of the same name.
 
 | CUBRID | `Value` variant | Notes |
 |:---|:---|:---|
@@ -231,8 +231,10 @@ variants as the type of the same name.
 | `TIMESTAMPTZ`, `TIMESTAMPLTZ` | `TimestampTz { zone, .. }` | wall-clock time in `zone` |
 | `DATETIMETZ`, `DATETIMELTZ` | `DatetimeTz { zone, .. }` | bound as text |
 | `BIT`, `VARBIT` | `Bytes` | |
-| `BLOB`, `CLOB` | `Bytes` | the raw value as received; no LOB API |
-| `SET`, `MULTISET`, `SEQUENCE`, `OBJECT` | `Bytes` | undecoded wire bytes |
+| `BLOB`, `CLOB` | `Lob { kind, size, locator }` | a reference; read the content in SQL with `BLOB_TO_BIT` or `CLOB_TO_CHAR` |
+| `SET`, `MULTISET`, `SEQUENCE` | `Collection { kind, element_type, elements }` | the server returns `NULL` for a collection with mixed element types; a collection inside a collection, which a plain `SEQUENCE` column can store, is an error for the whole query |
+| `OBJECT` | `Oid { page, slot, volume }` | |
+| none, as in `SELECT ?` or `SELECT id + ?` | the type of the value | the column reports `Null` |
 
 ## Architecture
 

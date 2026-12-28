@@ -2,7 +2,7 @@
 
 use crate::codec::PacketWriter;
 use crate::constants::*;
-use crate::value::Value;
+use crate::value::{LobKind, Value};
 
 /// Build a PrepareAndExecute request (FC=41).
 ///
@@ -110,6 +110,8 @@ pub fn write_get_last_insert_id(cas_info: &[u8; SIZE_CAS_INFO]) -> Vec<u8> {
 ///   misread the request.
 /// - An empty byte string is rejected: the server reads a zero-length value
 ///   argument as NULL, so it would be stored as NULL instead of as an empty value.
+/// - A collection must hold plain values of one type, because the wire format has room for
+///   one element type only.
 pub fn check_bind_params(expected: i32, params: &[Value]) -> Result<(), crate::ProtocolError> {
     if !usize::try_from(expected).is_ok_and(|n| n == params.len()) {
         return Err(crate::ProtocolError::InvalidPacket(format!(
@@ -117,16 +119,41 @@ pub fn check_bind_params(expected: i32, params: &[Value]) -> Result<(), crate::P
             params.len()
         )));
     }
-    if let Some(i) = params
-        .iter()
-        .position(|p| matches!(p, Value::Bytes(b) if b.is_empty()))
-    {
-        return Err(crate::ProtocolError::InvalidPacket(format!(
-            "parameter {} is an empty byte string, which the server would read as NULL",
-            i + 1
-        )));
+    for (i, param) in params.iter().enumerate() {
+        check_bind_param(param).map_err(|problem| {
+            crate::ProtocolError::InvalidPacket(format!("parameter {} {problem}", i + 1))
+        })?;
     }
     Ok(())
+}
+
+fn check_bind_param(value: &Value) -> Result<(), &'static str> {
+    match value {
+        Value::Bytes(v) if v.is_empty() => {
+            Err("is an empty byte string, which the server would read as NULL")
+        }
+        Value::Collection(collection) => {
+            let mut types = collection
+                .elements
+                .iter()
+                .filter(|v| !v.is_null())
+                .map(Value::wire_type);
+            if let Some(first) = types.next() {
+                if types.any(|t| t != first) {
+                    return Err("is a collection with elements of different types");
+                }
+            }
+            for element in &collection.elements {
+                if matches!(element, Value::Collection(_)) {
+                    return Err("is a collection inside a collection");
+                }
+                check_bind_param(element)
+                    .map_err(|_| "is a collection with an empty byte string")?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Encode bind parameters into wire format.
@@ -148,45 +175,41 @@ pub fn encode_bind_params(params: &[Value]) -> Vec<u8> {
 }
 
 fn encode_one_param(w: &mut PacketWriter, value: &Value) {
+    w.add_byte(value.wire_type() as u8);
+    encode_value(w, value);
+}
+
+/// Write `[i32 length][value]`.
+fn encode_value(w: &mut PacketWriter, value: &Value) {
     match value {
         Value::Null => {
-            w.add_byte(DataType::Null as u8);
             w.add_null();
         }
         Value::Bool(v) => {
-            w.add_byte(DataType::Short as u8);
             w.add_short(i16::from(*v));
         }
         Value::Short(v) => {
-            w.add_byte(DataType::Short as u8);
             w.add_short(*v);
         }
         Value::Int(v) => {
-            w.add_byte(DataType::Int as u8);
             w.add_int(*v);
         }
         Value::Long(v) => {
-            w.add_byte(DataType::Bigint as u8);
             w.add_long(*v);
         }
         Value::Float(v) => {
-            w.add_byte(DataType::Float as u8);
             w.add_float(*v);
         }
         Value::Double(v) => {
-            w.add_byte(DataType::Double as u8);
             w.add_double(*v);
         }
         Value::String(v) => {
-            w.add_byte(DataType::String as u8);
             w.write_null_term_string(v); // [len + 1] [bytes] [NUL]
         }
         Value::Bytes(v) => {
-            w.add_byte(DataType::VarBit as u8);
             w.add_bytes(v);
         }
         Value::Date { year, month, day } => {
-            w.add_byte(DataType::Date as u8);
             w.write_int(3 * SIZE_SHORT as i32);
             w.write_short(*year);
             w.write_short(*month);
@@ -199,7 +222,6 @@ fn encode_one_param(w: &mut PacketWriter, value: &Value) {
         } => {
             // The server reads a TIME after skipping a year/month/day prefix
             // (`net_arg_get_time` in `cas_net_buf.c`), so it is sent as six shorts.
-            w.add_byte(DataType::Time as u8);
             w.write_int(6 * SIZE_SHORT as i32);
             for v in [&0, &0, &0, hour, minute, second] {
                 w.write_short(*v);
@@ -213,7 +235,6 @@ fn encode_one_param(w: &mut PacketWriter, value: &Value) {
             minute,
             second,
         } => {
-            w.add_byte(DataType::Timestamp as u8);
             w.write_int(6 * SIZE_SHORT as i32);
             for v in [year, month, day, hour, minute, second] {
                 w.write_short(*v);
@@ -228,16 +249,44 @@ fn encode_one_param(w: &mut PacketWriter, value: &Value) {
             second,
             ms,
         } => {
-            w.add_byte(DataType::Datetime as u8);
             w.write_int(SIZE_DATETIME as i32);
             for v in [year, month, day, hour, minute, second, ms] {
                 w.write_short(*v);
             }
         }
-        // Sent as text, which the server converts to the column's zoned type.
         zoned @ (Value::TimestampTz { .. } | Value::DatetimeTz { .. }) => {
-            w.add_byte(DataType::String as u8);
             w.write_null_term_string(&zoned.to_string());
+        }
+        Value::Collection(v) => {
+            // [u8 element type] then every element as [i32 length][value]. An element's own
+            // type wins over `element_type`, which can name a type that is bound as text.
+            let element_type = v
+                .elements
+                .iter()
+                .find(|e| !e.is_null())
+                .map_or(v.element_type, Value::wire_type);
+            let mut inner = PacketWriter::new();
+            inner.write_byte(element_type as u8);
+            for element in &v.elements {
+                encode_value(&mut inner, element);
+            }
+            w.add_bytes(inner.as_bytes());
+        }
+        Value::Lob(v) => {
+            let mut inner = PacketWriter::new();
+            inner.write_int(match v.kind {
+                LobKind::Blob => DB_TYPE_BLOB,
+                LobKind::Clob => DB_TYPE_CLOB,
+            });
+            inner.write_long(v.size);
+            inner.write_null_term_string(&v.locator);
+            w.add_bytes(inner.as_bytes());
+        }
+        Value::Oid(v) => {
+            w.write_int(SIZE_OID as i32);
+            w.write_int(v.page);
+            w.write_short(v.slot);
+            w.write_short(v.volume);
         }
     }
 }
@@ -256,6 +305,7 @@ pub fn write_get_db_parameter(parameter: i32, cas_info: &[u8; SIZE_CAS_INFO]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::{Collection, CollectionKind, Lob, Oid};
 
     #[test]
     fn test_prepare_and_execute_starts_with_header() {
@@ -468,5 +518,61 @@ mod tests {
         assert!(check_bind_params(1, &[Value::Bytes(vec![1])]).is_ok());
         let err = check_bind_params(1, &[Value::Bytes(vec![])]).unwrap_err();
         assert!(err.to_string().contains("empty byte string"), "{err}");
+    }
+
+    fn encoded(value: impl Into<Value>) -> Vec<u8> {
+        encode_bind_params(&[value.into()])
+    }
+
+    #[test]
+    fn collections_are_bound_as_element_type_and_elements() {
+        let elements = [
+            8, 0, 0, 0, 4, 0, 0, 0, 1, // INT 1
+            0, 0, 0, 0, // NULL
+        ];
+        for (kind, code) in [
+            (CollectionKind::Set, 16),
+            // The server refuses 17 for a MULTISET and converts a SEQUENCE.
+            (CollectionKind::Multiset, 18),
+            (CollectionKind::Sequence, 18),
+        ] {
+            let mut expected = vec![0, 0, 0, 1, code, 0, 0, 0, elements.len() as u8];
+            expected.extend(elements);
+            assert_eq!(encoded(Collection::new(kind, [Some(1), None])), expected);
+        }
+    }
+
+    #[test]
+    fn lob_and_object_references_are_bound_as_received() {
+        let lob = Lob {
+            kind: LobKind::Clob,
+            size: 2,
+            locator: "f".to_string(),
+        };
+        let expected = [
+            0, 0, 0, 1, 24, 0, 0, 0, 18, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, b'f', 0,
+        ];
+        assert_eq!(encoded(lob), expected);
+        let oid = Oid {
+            page: 4289,
+            slot: 2,
+            volume: 0,
+        };
+        let expected = [0, 0, 0, 1, 19, 0, 0, 0, 8, 0, 0, 0x10, 0xC1, 0, 2, 0, 0];
+        assert_eq!(encoded(oid), expected);
+    }
+
+    #[test]
+    fn collections_that_cannot_be_bound_are_rejected() {
+        let check = |elements: Vec<Value>| {
+            let value = Collection::new(CollectionKind::Set, elements);
+            check_bind_params(1, &[value.into()]).map_err(|e| e.to_string())
+        };
+        assert!(check(vec![1.into(), Value::Null, 2.into()]).is_ok());
+        let error = check(vec![1.into(), "a".into()]).unwrap_err();
+        assert!(error.contains("parameter 1 is a collection with elements of different types"));
+        let inner = Collection::new(CollectionKind::Set, [1]);
+        assert!(check(vec![inner.into()]).is_err());
+        assert!(check(vec![Value::Bytes(Vec::new())]).is_err());
     }
 }

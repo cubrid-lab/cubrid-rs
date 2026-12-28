@@ -39,7 +39,7 @@ question to compare each proposed ADR with the current code and then accept it
 (#34). Unchecked criteria are still open obligations, not evidence.
 
 Open: transaction and statement handle types (#98), pool waiting and idle validation
-(#96, #97), typed LOB and collection values (#99).
+(#96, #97).
 
 ## References
 

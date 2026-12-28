@@ -372,16 +372,7 @@ Column metadata is one of the most complex parts of the CAS protocol. Each colum
 
 **This was one of the most confusing protocol details.**
 
-The `column_type` byte uses bit 7 (`0x80`) as a flag. When set, it indicates an "extended type" — the actual type code is in a supplementary byte that follows later in the metadata. When clear, the column_type byte directly contains the type code.
-
-```rust
-let raw_type = reader.read_u8();
-let (legacy_type, has_extended) = if raw_type & 0x80 != 0 {
-    (raw_type & 0x7F, true)  // mask off flag, read extended type later
-} else {
-    (raw_type, false)         // use directly
-};
-```
+The `column_type` byte uses bit 7 (`0x80`) as a flag. When it is clear, the byte is the type code. When it is set, the next byte is the type code, bits 5 and 6 mark a collection (see [Collection Types](#collection-types-set-multiset-sequence)) and the low bits hold the charset.
 
 We initially missed this flag entirely and got wrong type codes for columns with types above 127. The symptoms were subtle — queries would "work" but return strings where we expected integers, because the type code was being read as `column_type | 0x80` instead of the actual type.
 
@@ -409,15 +400,15 @@ CUBRID defines 25 data types with an intentional gap in the numbering:
 | 13 | `DATE` | `String` ("YYYY-MM-DD") |
 | 14 | `TIME` | `String` ("HH:MM:SS") |
 | 15 | `TIMESTAMP` | `String` ("YYYY-MM-DD HH:MM:SS") |
-| 16 | `SET` | `Vec<Value>` |
-| 17 | `MULTISET` | `Vec<Value>` |
-| 18 | `SEQUENCE` / `LIST` | `Vec<Value>` |
-| 19 | `OBJECT` | `String` (OID representation) |
+| 16 | `SET` | `Collection` |
+| 17 | `MULTISET` | `Collection` |
+| 18 | `SEQUENCE` / `LIST` | `Collection` |
+| 19 | `OBJECT` | `Oid` |
 | ~~20~~ | *(gap — no type 20)* | — |
 | 21 | `BIGINT` | `i64` |
 | 22 | `DATETIME` | `String` ("YYYY-MM-DD HH:MM:SS.fff") |
-| 23 | `BLOB` | `Vec<u8>` |
-| 24 | `CLOB` | `String` |
+| 23 | `BLOB` | `Lob` |
+| 24 | `CLOB` | `Lob` |
 | 25 | `ENUM` | `String` |
 
 ### The DataType 20 Gap
@@ -439,13 +430,24 @@ All fields are 4-byte big-endian signed integers. We convert these to formatted 
 
 ### Collection Types (SET, MULTISET, SEQUENCE)
 
-Collection values are encoded as nested type-tagged arrays:
+The type of a collection column takes two bytes: `[0x80 | collection | charset] [u8 element_type]`, where `collection` is `0x20` for `SET`, `0x40` for `MULTISET` and `0x60` for `SEQUENCE`. `element_type` can be 0. The value is:
 
 ```text
-[u8 element_type] [i32 num_elements] [element_1 ...] [element_2 ...] ...
+[u8 element_type] [i32 count]  then for each element: [i32 size] [value]
 ```
 
-Each element is itself a type-tagged value. This means collections can theoretically contain nested collections, though CUBRID's SQL syntax doesn't easily support this.
+A `NULL` element has size `-1`. There is one element type for the whole value, and the server returns `NULL` for a collection with mixed element types. A column declared as plain `SEQUENCE` can hold collections; their element type is then 16, 17 or 18. These crates refuse such a value.
+
+To bind a collection, send `[u8 element_type]` and the elements without the count. The server refuses type 17 (`MULTISET`) with error -454, so a multiset is sent as `SEQUENCE`.
+
+### LOB and OBJECT Values
+
+```text
+BLOB, CLOB: [i32 33 or 34] [i64 content size] [i32 locator size] [locator, NUL-terminated]
+OBJECT:     [i32 page] [i16 slot] [i16 volume]
+```
+
+A bound value takes the same form.
 
 ---
 
@@ -477,16 +479,18 @@ Cross-referencing with cubrid-go revealed the special handling: when all column 
 
 ### Implementation
 
-```rust
-fn parse_value(col_type: DataType, data: &[u8]) -> Value {
-    if col_type == DataType::Null && !data.is_empty() {
-        // Stored procedure result: first byte is actual type
-        let actual_type = DataType::from_u8(data[0]);
-        return parse_typed_value(actual_type, &data[1..]);
-    }
-    parse_typed_value(col_type, data)
-}
-```
+The type in front of the value has the same one- or two-byte form as in the column metadata. The form depends on the protocol version that the client announces in the broker handshake, not on the server version or the statement:
+
+| Announced version | `INT` 2 in a column of type 0 |
+|:---|:---|
+| 5 and 6 | `08` `00 00 00 02` |
+| 7, 8 and 12 | `85 08` `00 00 00 02` (the low bits of the first byte are the charset; 10.2 sent `83 08`) |
+
+This was recorded on 10.2, 11.0, 11.2 and 11.4. These crates announce 7, so they receive two bytes.
+
+The same applies to a `SELECT` whose column is a bound value (`SELECT ?`) or an expression whose type depends on one (`id + ?`, `SUM(id * ?)`, `COALESCE(id, ?)`): the column type is 0 and every value that is not `NULL` carries its own type. Other expressions with a bound value have a normal column type and no type in front of the value, for example `id = ?`, `CONCAT(v, ?)` and `CAST(? AS INT)`. `NULL` is size `-1` in both cases.
+
+JSON is an exception. `EVALUATE JSON_OBJECT('a', 1)` announces type 0, but the value is the bare text `{"a":1}` with no type in front of it. No JSON text starts with a byte that is a type code (0 to 32) or has the bit `0x80`, so it cannot be mistaken for a typed value. These crates return an error for it.
 
 ---
 
