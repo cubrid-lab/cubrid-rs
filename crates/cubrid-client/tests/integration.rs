@@ -1745,6 +1745,16 @@ fn test_call_and_evaluate_return_their_value() {
     let bound = client.query("EVALUATE ? + 1", &[Value::Int(41)]).unwrap();
     assert_eq!(bound.rows, [[Value::Int(42)]]);
 
+    // The server sends JSON from EVALUATE without a type, and from SELECT as text.
+    let json = "JSON_OBJECT('a', 1)";
+    let error = client.query(&format!("EVALUATE {json}"), &[]).unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported data type: 123"),
+        "{error}"
+    );
+    let text = client.query(&format!("SELECT {json}"), &[]).unwrap();
+    assert_eq!(text.rows, [[Value::from("{\"a\":1}")]]);
+
     let user = "CALL find_user('public') ON CLASS db_user";
     let user = client.query(user, &[]).unwrap();
     assert!(matches!(user.rows[0][0], Value::Oid(_)), "{user:?}");

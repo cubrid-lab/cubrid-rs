@@ -89,3 +89,20 @@ fn a_failed_commit_is_an_error_and_nothing_is_repeated() {
         [PREPARE_AND_EXECUTE, CLOSE_HANDLE, END_TRAN]
     );
 }
+
+/// The server commits with the reply that holds the value, so the error comes too late to
+/// stop the work of the statement.
+#[test]
+fn a_value_that_cannot_be_decoded_is_an_error_after_the_commit() {
+    let peer = start(&[EVALUATED_JSON, EVALUATED_JSON_ROW, DONE]);
+    let mut client = Client::connect(&peer.dsn).unwrap();
+    let error = client
+        .query("EVALUATE JSON_OBJECT('a', 1)", &[])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported data type: 123"),
+        "{error}"
+    );
+    client.close().unwrap();
+    assert_eq!(peer.requests(), [PREPARE_AND_EXECUTE, FETCH, CLOSE_HANDLE]);
+}

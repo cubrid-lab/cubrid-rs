@@ -139,12 +139,15 @@ Sync `Statement::query` is deprecated and always fails: use `query_with`.
 
 `query("CALL ...")` and `query("EVALUATE ...")` return one row with one value, which is
 `NULL` for a procedure. Its column has no name and reports the type `Null`; the value has
-the real type. `OUT` parameters are not supported.
+the real type. `OUT` parameters are not supported. A JSON value, as in
+`EVALUATE JSON_OBJECT('a', 1)`, is an error, because the server sends it without a type;
+`SELECT JSON_OBJECT('a', 1)` returns it as text.
 
 With auto-commit on, the server commits a statement with rows only when the last row has
 been fetched. `execute` does not fetch, so for a `CALL`, or a large `SELECT`, it sends a
 COMMIT itself. An error from that COMMIT is returned by `execute`: the statement ran, and
-whether it was committed is unknown unless the server refused it.
+whether it was committed is unknown unless the server refused it. If `query` cannot decode
+the value of a `CALL`, the server has already committed the work, so do not repeat the call.
 
 ## DSN Format
 

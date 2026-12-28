@@ -27,6 +27,14 @@ pub const PREPARED: &str = "01fffffb00000001ffffffff0e00000000000000000185000000
 /// EXECUTE of the prepared statement: the end of `EVALUATED`, from the row count on.
 pub const EXECUTED: &str =
     "01fffffb0000000100000000010e000000010000000000000000000000000000000000fffffffe";
+/// The same two replies for `EVALUATE JSON_OBJECT('a', 1)`. The server sends the JSON text
+/// without a type, so the value cannot be decoded. It has committed here too.
+pub const EVALUATED_JSON: &str =
+    "01fffffb00000007ffffffff0e0000000000000000018500000000000000000000010000000001000000\
+    000100000000000100000000000000000000000100000000010e00000001000000000000000000000000\
+    0000000000fffffffe";
+pub const EVALUATED_JSON_ROW: &str =
+    "00fffffb0000000000000001000000010000000000000000000000087b2261223a317d0001";
 /// Success of a request that returns nothing, with a transaction open and without.
 pub const DONE_IN_TRANSACTION: &str = "01fffffb00000000";
 pub const DONE: &str = "00fffffb00000000";
