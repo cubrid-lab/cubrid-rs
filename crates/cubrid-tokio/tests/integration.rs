@@ -1728,3 +1728,72 @@ async fn test_async_rows_that_cannot_be_decoded_do_not_use_up_the_session() {
     }
     client.ping().await.unwrap();
 }
+
+/// The server commits a statement with rows after the last row was fetched. When a row
+/// cannot be decoded, the rest is not fetched, so the client has to end the transaction:
+/// otherwise the lock on the table stays, and no other session can alter it.
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_a_row_that_cannot_be_decoded_does_not_keep_the_table_locked() {
+    let table = test_table("undecodable_lock");
+    let mut other = Client::connect(&test_dsn()).await.unwrap();
+    for sql in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id INT, s SEQUENCE, v VARCHAR(3000))"),
+        format!(
+            "INSERT INTO {table} SELECT ROWNUM, {{1}}, REPEAT('x', 3000) FROM db_attribute \
+             WHERE ROWNUM <= 300"
+        ),
+        "SET TRANSACTION LOCK TIMEOUT 1".to_string(),
+    ] {
+        other.execute(&sql, &[]).await.unwrap();
+    }
+
+    let mut client = Client::connect(&test_dsn()).await.unwrap();
+    let direct = format!("SELECT id, s, v FROM {table} ORDER BY id");
+    let bound = format!("SELECT id, s, v FROM {table} WHERE id > ? ORDER BY id");
+    // The first row comes with the reply to the statement, row 250 with a later FETCH.
+    for bad in [1, 250] {
+        let nest = format!("UPDATE {table} SET s = IF(id = {bad}, {{{{1}}}}, {{1}})");
+        other.execute(&nest, &[]).await.unwrap();
+        for mode in ["query", "bound query", "execute", "bound execute"] {
+            let result = match mode {
+                "query" => client.query(&direct, &[]).await.map(|_| ()),
+                "bound query" => client.query(&bound, &[Value::Int(0)]).await.map(|_| ()),
+                "execute" => client.execute(&direct, &[]).await.map(|_| ()),
+                _ => client.execute(&bound, &[Value::Int(0)]).await.map(|_| ()),
+            };
+            // `execute` does not fetch, so it never sees the later row.
+            if bad == 1 || mode.ends_with("query") {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("unsupported data type: 18"),
+                    "{mode}: {error}"
+                );
+            } else {
+                result.unwrap();
+            }
+            let alter = format!("ALTER TABLE {table} MODIFY COLUMN v VARCHAR(3000)");
+            if let Err(error) = other.execute(&alter, &[]).await {
+                panic!("{mode}, row {bad}: the table is still locked: {error}");
+            }
+        }
+    }
+
+    // With auto-commit off the transaction stays the caller's.
+    client.set_auto_commit(false);
+    client
+        .execute(&format!("INSERT INTO {table} (id) VALUES (301)"), &[])
+        .await
+        .unwrap();
+    client.query(&direct, &[]).await.unwrap_err();
+    assert!(client.in_transaction());
+    client.rollback().await.unwrap();
+    let inserted = format!("SELECT id FROM {table} WHERE id = 301");
+    let inserted = other.query(&inserted, &[]).await.unwrap();
+    assert!(inserted.is_empty());
+    other
+        .execute(&format!("DROP TABLE {table}"), &[])
+        .await
+        .unwrap();
+}
