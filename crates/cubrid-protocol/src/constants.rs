@@ -101,6 +101,11 @@ pub enum FunctionCode {
     PrepareAndExecute = 41,
 }
 
+/// The number of the `BLOB` type inside a LOB value. It differs from [`DataType::Blob`].
+pub(crate) const DB_TYPE_BLOB: i32 = 33;
+/// The number of the `CLOB` type inside a LOB value.
+pub(crate) const DB_TYPE_CLOB: i32 = 34;
+
 /// CUBRID column data types as defined by the CAS protocol.
 ///
 /// These values match the wire format exactly — the discriminant is the
@@ -203,6 +208,11 @@ impl DataType {
             32 => Some(Self::DatetimeLtz),
             _ => None,
         }
+    }
+
+    /// Whether this is `SET`, `MULTISET` or `SEQUENCE`.
+    pub fn is_collection(self) -> bool {
+        matches!(self, Self::Set | Self::Multiset | Self::Sequence)
     }
 
     /// Get the database type name as a string.

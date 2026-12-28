@@ -6,7 +6,8 @@
 //! Run with: `cargo test -p cubrid-client --test integration -- --ignored`
 
 use cubrid_client::Client;
-use cubrid_protocol::value::Value;
+use cubrid_protocol::constants::DataType;
+use cubrid_protocol::value::{Collection, CollectionKind, LobKind, Value};
 
 fn test_dsn() -> String {
     std::env::var("CUBRID_TEST_URL")
@@ -1586,5 +1587,135 @@ fn test_zoned_datetime_types_decode_and_bind() {
         .query(&format!("SELECT a, b FROM {table}"), &[])
         .unwrap();
     assert_eq!(stored.rows, [values.to_vec()]);
+    client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
+}
+
+/// Collections, LOB references and bound values without a column type (#99).
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_collections_lobs_and_untyped_values_round_trip() {
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    let table = "rs_collections_99";
+    client
+        .execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
+        .unwrap();
+    client
+        .execute(
+            &format!(
+                "CREATE TABLE {table} (id INT, s SET(INT), m MULTISET(VARCHAR(5)), \
+                 q SEQUENCE(NUMERIC(5,2)), b BLOB, c CLOB, tail INT)"
+            ),
+            &[],
+        )
+        .unwrap();
+    client
+        .execute(
+            &format!(
+                "INSERT INTO {table} VALUES (1, {{2, 1, 2}}, {{'한', '한'}}, {{2.5, NULL, 1}}, \
+                 BIT_TO_BLOB(X'0102'), CHAR_TO_CLOB('hi'), 7)"
+            ),
+            &[],
+        )
+        .unwrap();
+
+    let result = client
+        .query(&format!("SELECT * FROM {table}"), &[])
+        .unwrap();
+    let types: Vec<DataType> = result.columns.iter().map(|c| c.column_type).collect();
+    assert_eq!(
+        types[1..6],
+        [
+            DataType::Set,
+            DataType::Multiset,
+            DataType::Sequence,
+            DataType::Blob,
+            DataType::Clob
+        ]
+    );
+    let row = &result.rows[0];
+    let sequence = Collection {
+        element_type: DataType::Numeric,
+        ..Collection::new(CollectionKind::Sequence, [Some("2.50"), None, Some("1.00")])
+    };
+    assert_eq!(row[1], Collection::new(CollectionKind::Set, [1, 2]).into());
+    assert_eq!(
+        row[2],
+        Collection::new(CollectionKind::Multiset, ["한", "한"]).into()
+    );
+    assert_eq!(row[3], sequence.into());
+    assert!(matches!(&row[4], Value::Lob(v) if v.kind == LobKind::Blob && v.size == 2));
+    assert!(matches!(&row[5], Value::Lob(v) if v.kind == LobKind::Clob && v.size == 2));
+    // Nothing in front of this column was misread.
+    assert_eq!(row[6], Value::Int(7));
+
+    // The decoded row can be bound again. The server copies the LOB content.
+    let mut copy = row.clone();
+    copy[0] = Value::Int(2);
+    client
+        .execute(
+            &format!("INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?)"),
+            &copy,
+        )
+        .unwrap();
+    let stored = client
+        .query(&format!("SELECT * FROM {table} WHERE id = 2"), &[])
+        .unwrap();
+    assert_eq!(stored.rows[0][1..4], row[1..4]);
+    let content = client
+        .query(
+            &format!("SELECT BLOB_TO_BIT(b), CLOB_TO_CHAR(c) FROM {table} WHERE id = 2"),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        content.rows,
+        [[Value::Bytes(vec![1, 2]), Value::from("hi")]]
+    );
+    client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
+
+    let bound = [
+        Value::Int(7),
+        Value::from("한글"),
+        Value::Long(i64::MIN),
+        Value::Double(1.5),
+        Value::Bytes(vec![1, 2]),
+        Collection::new(CollectionKind::Set, [1, 2]).into(),
+        Value::Null,
+    ];
+    let result = client.query("SELECT ?, ?, ?, ?, ?, ?, ?", &bound).unwrap();
+    assert_eq!(result.rows, [bound]);
+}
+
+/// Only tables that do not reuse OIDs can return an object. That is the default up to 10.x
+/// and needs `DONT_REUSE_OID` from 11.0 on.
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_object_values_round_trip() {
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    let table = "rs_object_99";
+    client
+        .execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
+        .unwrap();
+    let create = format!("CREATE TABLE {table} (id INT)");
+    if client
+        .execute(&format!("{create} DONT_REUSE_OID"), &[])
+        .is_err()
+    {
+        client.execute(&create, &[]).unwrap();
+    }
+    client
+        .execute(&format!("INSERT INTO {table} VALUES (1), (2)"), &[])
+        .unwrap();
+    let found = client
+        .query(&format!("SELECT {table} FROM {table} WHERE id = 2"), &[])
+        .unwrap();
+    let object = found.rows[0][0].clone();
+    assert!(matches!(object, Value::Oid(_)), "{object:?}");
+    // Comparing an object column with a bound object is not checked: a server process that
+    // had served earlier tables sometimes found no row for the right object.
+    let same = client
+        .query("SELECT ?", std::slice::from_ref(&object))
+        .unwrap();
+    assert_eq!(same.rows, [[object]]);
     client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
 }

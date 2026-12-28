@@ -7,7 +7,7 @@ use crate::codec::PacketReader;
 use crate::constants::*;
 use crate::error::ProtocolError;
 use crate::types::*;
-use crate::value::Value;
+use crate::value::{Collection, CollectionKind, Lob, LobKind, Oid, Value};
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -38,11 +38,31 @@ fn checked_count(
         })
 }
 
+/// Read the type of a column or of a value that carries its own type.
+///
+/// Either one byte with the type, or `[0x80 | collection << 5 | charset] [u8 type]`. In the
+/// second form a collection's type is in the first byte, and the second byte is the type of
+/// its elements.
+fn parse_type(reader: &mut PacketReader<'_>) -> Result<DataType, ProtocolError> {
+    let first = reader.parse_byte()?;
+    let code = if first & 0x80 == 0 {
+        first
+    } else {
+        reader.parse_byte()?
+    };
+    match first & 0xE0 {
+        0xA0 => Ok(DataType::Set),
+        0xC0 => Ok(DataType::Multiset),
+        0xE0 => Ok(DataType::Sequence),
+        _ => DataType::from_u8(code).ok_or(ProtocolError::UnsupportedType(code)),
+    }
+}
+
 /// Parse column metadata entries from the reader.
 ///
 /// Wire format per column:
 /// ```text
-/// [u8 legacy_type]           — if bit 0x80 set, read next byte as actual type
+/// [type]                     — see `parse_type`
 /// [i16 scale]
 /// [i32 precision]
 /// [i32 name_len] [name_bytes]
@@ -65,14 +85,7 @@ pub fn parse_column_metadata(
     let count = checked_count(reader, count, MIN_COLUMN_BYTES)?;
     let mut cols = Vec::with_capacity(count);
     for _ in 0..count {
-        let legacy_type = reader.parse_byte()?;
-        let col_type = if legacy_type & 0x80 != 0 {
-            reader.parse_byte()?
-        } else {
-            legacy_type
-        };
-        let data_type =
-            DataType::from_u8(col_type).ok_or(ProtocolError::UnsupportedType(col_type))?;
+        let data_type = parse_type(reader)?;
 
         let scale = reader.parse_short()?;
         let precision = reader.parse_int()?;
@@ -156,10 +169,78 @@ fn parse_zone(
     reader.parse_null_term_string(length)
 }
 
+/// `[u8 element type] [i32 count]`, then `[i32 size] [value]` for each element.
+fn parse_collection(
+    reader: &mut PacketReader<'_>,
+    kind: CollectionKind,
+) -> Result<Value, ProtocolError> {
+    let code = reader.parse_byte()?;
+    let element_type = DataType::from_u8(code).ok_or(ProtocolError::UnsupportedType(code))?;
+    // A server never nests collections. Refusing them also bounds the recursion.
+    if element_type.is_collection() {
+        return Err(ProtocolError::UnsupportedType(code));
+    }
+    let count = reader.parse_int()?;
+    let count = checked_count(reader, count, SIZE_INT)?;
+    let mut elements = Vec::with_capacity(count);
+    for _ in 0..count {
+        elements.push(match usize::try_from(reader.parse_int()?) {
+            Ok(size) if size > 0 => read_value(reader, element_type, size)?,
+            _ => Value::Null,
+        });
+    }
+    Ok(Value::Collection(Collection {
+        kind,
+        element_type,
+        elements,
+    }))
+}
+
+/// `[i32 type] [i64 content size] [i32 locator size] [locator]`.
+fn parse_lob(reader: &mut PacketReader<'_>) -> Result<Value, ProtocolError> {
+    let kind = match reader.parse_int()? {
+        DB_TYPE_BLOB => LobKind::Blob,
+        DB_TYPE_CLOB => LobKind::Clob,
+        other => {
+            return Err(ProtocolError::InvalidPacket(format!(
+                "unknown LOB type {other}"
+            )))
+        }
+    };
+    let size = reader.parse_long()?;
+    let locator_size = reader.parse_int()?;
+    let locator_size = checked_count(reader, locator_size, 1)?;
+    let locator = reader.parse_null_term_string(locator_size)?;
+    Ok(Value::Lob(Lob {
+        kind,
+        size,
+        locator,
+    }))
+}
+
 /// Read a single typed column value from the reader.
 ///
-/// `col_type` is the CUBRID data type; `size` is the byte count to read.
+/// `col_type` is the CUBRID data type; `size` is the byte count to read. A value that does
+/// not take exactly `size` bytes is an error, so a misread type cannot shift the values
+/// that follow it.
 pub fn read_value(
+    reader: &mut PacketReader<'_>,
+    col_type: DataType,
+    size: usize,
+) -> Result<Value, ProtocolError> {
+    let start = reader.position();
+    let value = read_unchecked(reader, col_type, size)?;
+    let used = reader.position() - start;
+    if used != size {
+        return Err(ProtocolError::InvalidPacket(format!(
+            "a {} value took {used} of {size} bytes",
+            col_type.type_name()
+        )));
+    }
+    Ok(value)
+}
+
+fn read_unchecked(
     reader: &mut PacketReader<'_>,
     col_type: DataType,
     size: usize,
@@ -261,16 +342,20 @@ pub fn read_value(
                 zone,
             })
         }
-        DataType::Bit | DataType::VarBit | DataType::Blob | DataType::Clob => {
+        DataType::Bit | DataType::VarBit => {
             let bytes = reader.parse_raw_bytes(size)?;
             Ok(Value::Bytes(bytes))
         }
         DataType::Null => Ok(Value::Null),
-        DataType::Set | DataType::Multiset | DataType::Sequence | DataType::Object => {
-            // Collections and objects — return raw bytes for now
-            let bytes = reader.parse_raw_bytes(size)?;
-            Ok(Value::Bytes(bytes))
-        }
+        DataType::Blob | DataType::Clob => parse_lob(reader),
+        DataType::Set => parse_collection(reader, CollectionKind::Set),
+        DataType::Multiset => parse_collection(reader, CollectionKind::Multiset),
+        DataType::Sequence => parse_collection(reader, CollectionKind::Sequence),
+        DataType::Object => Ok(Value::Oid(Oid {
+            page: reader.parse_int()?,
+            slot: reader.parse_short()?,
+            volume: reader.parse_short()?,
+        })),
     }
 }
 
@@ -285,8 +370,8 @@ pub fn read_value(
 ///   [value_bytes]
 /// ```
 ///
-/// For CALL/SP statement types or when the column type is NULL,
-/// the first byte of the value is the actual type code.
+/// For CALL/SP statement types or when the column type is NULL, which is the case for a
+/// bound value in a select list, the value starts with its own type (see `parse_type`).
 pub fn parse_row_data(
     reader: &mut PacketReader<'_>,
     tuple_count: i32,
@@ -312,20 +397,15 @@ pub fn parse_row_data(
             let mut actual_size = size as usize;
             let mut col_type = col.column_type;
 
-            // For CALL/SP results or NULL-typed columns, the first byte is the type
             if is_call_type || col_type == DataType::Null {
-                let type_byte = reader.parse_byte()?;
-                actual_size -= 1;
+                let start = reader.position();
+                col_type = parse_type(reader)?;
+                let prefix = reader.position() - start;
+                actual_size = actual_size.checked_sub(prefix).ok_or_else(|| {
+                    ProtocolError::InvalidPacket(format!("no room for a type in {size} bytes"))
+                })?;
                 if actual_size == 0 {
                     row.push(Value::Null);
-                    continue;
-                }
-                if let Some(dt) = DataType::from_u8(type_byte) {
-                    col_type = dt;
-                } else {
-                    // Unknown type — read as raw bytes
-                    let bytes = reader.parse_raw_bytes(actual_size)?;
-                    row.push(Value::Bytes(bytes));
                     continue;
                 }
             }
@@ -1347,39 +1427,6 @@ mod tests {
     }
 
     #[test]
-    fn test_read_value_set_type() {
-        // Set, Multiset, Sequence, Object types should return raw bytes
-        let set_data: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04];
-        let mut reader = PacketReader::new(&set_data);
-        let val = read_value(&mut reader, DataType::Set, 4).unwrap();
-        assert_eq!(val, Value::Bytes(vec![0x01, 0x02, 0x03, 0x04]));
-    }
-
-    #[test]
-    fn test_read_value_multiset_type() {
-        let data: Vec<u8> = vec![0xAA, 0xBB];
-        let mut reader = PacketReader::new(&data);
-        let val = read_value(&mut reader, DataType::Multiset, 2).unwrap();
-        assert_eq!(val, Value::Bytes(vec![0xAA, 0xBB]));
-    }
-
-    #[test]
-    fn test_read_value_sequence_type() {
-        let data: Vec<u8> = vec![0xCC];
-        let mut reader = PacketReader::new(&data);
-        let val = read_value(&mut reader, DataType::Sequence, 1).unwrap();
-        assert_eq!(val, Value::Bytes(vec![0xCC]));
-    }
-
-    #[test]
-    fn test_read_value_object_type() {
-        let data: Vec<u8> = vec![0x10, 0x20, 0x30];
-        let mut reader = PacketReader::new(&data);
-        let val = read_value(&mut reader, DataType::Object, 3).unwrap();
-        assert_eq!(val, Value::Bytes(vec![0x10, 0x20, 0x30]));
-    }
-
-    #[test]
     fn test_parse_row_data_null_typed_column() {
         // Test CALL/SP result type detection: column with Null type gets type from first byte
         let col = ColumnMetaData {
@@ -1450,42 +1497,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_row_data_null_typed_column_unknown_type() {
-        // Null-typed column with unknown type byte → raw bytes
-        let col = ColumnMetaData {
-            column_type: DataType::Null,
-            scale: 0,
-            precision: 255,
-            name: "result".to_string(),
-            real_name: "result".to_string(),
-            table_name: "".to_string(),
-            is_nullable: true,
-            default_value: String::new(),
-            is_auto_increment: false,
-            is_unique_key: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-        };
-
-        let mut data = Vec::new();
-        // row_index
-        data.extend_from_slice(&1i32.to_be_bytes());
-        // OID
-        data.extend_from_slice(&[0u8; SIZE_OID]);
-        // column size = 5 (1 byte type + 4 bytes data)
-        data.extend_from_slice(&5i32.to_be_bytes());
-        // type byte = 0xFF (unknown)
-        data.push(0xFF);
-        // raw data
-        data.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
-
-        let mut reader = PacketReader::new(&data);
-        let rows = parse_row_data(&mut reader, 1, &[col], StatementType::Call).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][0], Value::Bytes(vec![0x01, 0x02, 0x03, 0x04]));
-    }
-
-    #[test]
     fn test_parse_execute_error() {
         let mut data = Vec::new();
         // CAS_INFO
@@ -1522,5 +1533,144 @@ mod tests {
         let mut data = vec![0u8; 8]; // CAS_INFO, response code 0
         data.extend_from_slice(&(-1i32).to_be_bytes());
         assert!(parse_fetch(&data, &[], StatementType::Select).is_err());
+    }
+
+    // The bytes of the tests below were recorded from CUBRID 11.4.7.
+
+    fn column_of(type_bytes: &[u8]) -> ColumnMetaData {
+        let mut w = crate::codec::PacketWriter::new();
+        w.write_raw_bytes(type_bytes);
+        w.write_short(0); // scale
+        w.write_int(0); // precision
+        for name in ["c", "c", "t"] {
+            w.write_null_term_string(name);
+        }
+        w.write_byte(0);
+        w.write_null_term_string("");
+        w.write_filler(7);
+        let bytes = w.into_bytes();
+        parse_column_metadata(&mut PacketReader::new(&bytes), 1)
+            .unwrap()
+            .remove(0)
+    }
+
+    /// One row of columns with these type bytes and values, followed by `INT` 7.
+    fn decode_row(cells: &[(&[u8], &[u8])]) -> Result<Vec<Value>, ProtocolError> {
+        let mut columns: Vec<_> = cells.iter().map(|(t, _)| column_of(t)).collect();
+        columns.push(column_of(&[0x80, 8]));
+        let mut w = crate::codec::PacketWriter::new();
+        w.write_int(1);
+        w.write_filler(SIZE_OID);
+        for (_, value) in cells {
+            w.add_bytes(value);
+        }
+        w.add_int(7);
+        let bytes = w.into_bytes();
+        let mut reader = PacketReader::new(&bytes);
+        let mut row = parse_row_data(&mut reader, 1, &columns, StatementType::Select)?.remove(0);
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(row.pop(), Some(Value::Int(7)));
+        Ok(row)
+    }
+
+    #[test]
+    fn collections_keep_their_type_and_elements() {
+        assert_eq!(column_of(&[0xA0, 8]).column_type, DataType::Set);
+        assert_eq!(column_of(&[0xC5, 2]).column_type, DataType::Multiset);
+        assert_eq!(column_of(&[0xE0, 0]).column_type, DataType::Sequence);
+
+        let set = [
+            8, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 2,
+        ];
+        let multiset = [2, 0, 0, 0, 2, 0, 0, 0, 2, 0x61, 0, 0, 0, 0, 2, 0x61, 0];
+        let with_null = [8, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 1, 255, 255, 255, 255];
+        let empty = [8, 0, 0, 0, 0];
+        let row = decode_row(&[
+            (&[0xA0, 8], &set),
+            (&[0xC5, 2], &multiset),
+            (&[0xE0, 0], &with_null),
+            (&[0xA0, 8], &empty),
+        ])
+        .unwrap();
+        let empty = Collection {
+            kind: CollectionKind::Set,
+            element_type: DataType::Int,
+            elements: Vec::new(),
+        };
+        assert_eq!(
+            row,
+            [
+                Collection::new(CollectionKind::Set, [1, 2]).into(),
+                Collection::new(CollectionKind::Multiset, ["a", "a"]).into(),
+                Collection::new(CollectionKind::Sequence, [Some(1), None]).into(),
+                Value::Collection(empty),
+            ]
+        );
+    }
+
+    #[test]
+    fn lob_and_object_values_are_references() {
+        let mut blob = vec![0, 0, 0, 33, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 7];
+        blob.extend_from_slice(b"file:a\0");
+        let object = [0, 0, 0x10, 0xC1, 0, 2, 0, 0];
+        let row = decode_row(&[(&[0x80, 23], &blob), (&[0x80, 19], &object)]).unwrap();
+        assert_eq!(
+            row,
+            [
+                Value::Lob(Lob {
+                    kind: LobKind::Blob,
+                    size: 2,
+                    locator: "file:a".to_string(),
+                }),
+                Value::Oid(Oid {
+                    page: 4289,
+                    slot: 2,
+                    volume: 0,
+                }),
+            ]
+        );
+    }
+
+    /// `SELECT ?` announces type 0 and puts the type in front of the value.
+    #[test]
+    fn a_bound_value_in_a_select_list_carries_its_own_type() {
+        let untyped = [0x80, 0];
+        let set = [0xA0, 8, 8, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 5];
+        let row = decode_row(&[
+            (&untyped, &[0x85, 8, 0, 0, 0, 7]),
+            (&untyped, &[0x85, 1, 0xED, 0x95, 0x9C, 0]),
+            (&untyped, &set),
+            (&untyped, &[]),
+        ])
+        .unwrap();
+        assert_eq!(
+            row,
+            [
+                Value::Int(7),
+                Value::from("한"),
+                Collection::new(CollectionKind::Set, [5]).into(),
+                Value::Null,
+            ]
+        );
+    }
+
+    #[test]
+    fn values_that_do_not_match_their_type_are_errors() {
+        let cases: [(&[u8], &[u8]); 8] = [
+            (&[8], &[0, 0, 0, 1, 0]),                       // INT with 5 bytes
+            (&[9], &[0, 0, 0, 1]),                          // SMALLINT with 4 bytes
+            (&[0], &[99, 1]),                               // unknown type
+            (&[0], &[0x80]),                                // type cut short
+            (&[0xA0, 8], &[8, 0x7F, 0xFF, 0xFF, 0xFF]),     // impossible count
+            (&[0xA0, 8], &[8, 0, 0, 0, 0, 1]),              // bytes left over
+            (&[0xA0, 8], &[16, 0, 0, 0, 1, 0, 0, 0, 1, 8]), // nested collection
+            (&[23], &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // unknown LOB
+        ];
+        for (column, value) in cases {
+            assert!(
+                decode_row(&[(column, value)]).is_err(),
+                "{column:?} {value:?}"
+            );
+        }
     }
 }

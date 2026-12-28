@@ -23,8 +23,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 
 ### Fixed
+- `SET`, `MULTISET` and `SEQUENCE` columns were decoded as their element type, so a
+  `SET(INT)` came back as one meaningless `INT` and could shift or break the rest of the
+  row. They are now `Value::Collection` (#99).
+- A bound value in a select list, as in `SELECT ?`, came back as undecoded bytes. It now
+  has the type that was bound (#99).
+- A value whose length does not fit its type is an error (#99).
 
 ### Added
+- `BLOB` and `CLOB` values decode into `Value::Lob`, a reference, and `OBJECT` values into
+  `Value::Oid`; collections, LOB references and OIDs can be bound (#99). They were
+  `Value::Bytes`. Exhaustive matches on `Value` need the new variants.
 - `TIMESTAMPTZ`, `TIMESTAMPLTZ`, `DATETIMETZ` and `DATETIMELTZ` values decode into
   `Value::TimestampTz` / `Value::DatetimeTz` (#104). Exhaustive matches on `Value`
   or `DataType` need the new variants.
