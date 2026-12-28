@@ -11,8 +11,9 @@ ADRs preserve **why** a consequential technical or release decision was made, th
 | [0003](0003-native-architecture-boundaries.md) | Native CUBRID architecture boundaries | Accepted 2026-12-22 |
 | [0004](0004-test-first-development.md) | TDD: design contract, Red–Green–Refactor and live-CUBRID verification | Accepted 2026-12-22 |
 | [0005](0005-development-setup.md) | Reproducible language-native developer setup and verification | Accepted 2026-12-22 |
+| [0006](0006-borrowed-transactions-and-statements.md) | Transactions and statements borrow the connection | Proposed |
 
-The maintainer accepted all five together, the release policy (0001) before the
+The maintainer accepted 0001 to 0005 together, the release policy (0001) before the
 architecture (0003). Open obligations are listed in each record.
 
 ## ADR lifecycle
