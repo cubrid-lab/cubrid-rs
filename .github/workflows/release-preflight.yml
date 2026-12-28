@@ -106,7 +106,7 @@ jobs:
           passed=$(awk '/^test result: ok\./ {n += $4} END {print n + 0}' evidence/tls-tests.log)
           echo "tls_passed=$passed" | tee -a evidence/live.txt "$GITHUB_STEP_SUMMARY"
           [[ "$passed" -eq 2 ]] || { echo "::error::Expected the sync and Tokio TLS cases"; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: live-evidence-${{ matrix.cubrid-version }}
