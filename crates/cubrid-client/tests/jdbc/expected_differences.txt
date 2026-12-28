@@ -1,0 +1,16 @@
+# Differences that scripts/jdbc_compare.sh accepts, in the order of cases.txt.
+# `-` is what the CUBRID JDBC driver returns, `+` is what this driver returns.
+
+# java.sql types have no zero date, so JDBC throws "Zero date can not be represented"
+# unless the URL sets zeroDateTimeBehavior. This driver returns the zero fields.
+-date zero: error -21027
++date zero: DATE | 0000-00-00
+-timestamp zero: error -21027
++timestamp zero: TIMESTAMP | 0000-00-00 00:00:00.000
+-datetime zero: error -21027
++datetime zero: DATETIME | 0000-00-00 00:00:00.000
+
+# The server describes JSON as VARCHAR to this driver, which asks for CAS protocol 7. The
+# text is the same.
+-json: JSON | '{"a":1}'
++json: VARCHAR | '{"a":1}'
