@@ -1719,3 +1719,22 @@ fn test_object_values_round_trip() {
     assert_eq!(same.rows, [[object]]);
     client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
 }
+
+/// The server ends a session that leaves too many handles open. That took 884 to 1505 of
+/// these queries on 10.2, 11.0, 11.2 and 11.4.
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_rows_that_cannot_be_decoded_do_not_use_up_the_session() {
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    for i in 0..3000 {
+        // A collection inside a collection is not supported.
+        let error = client
+            .query("SELECT SEQUENCE{SEQUENCE{1}}", &[])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported data type: 18"),
+            "query {i}: {error}"
+        );
+    }
+    client.ping().unwrap();
+}

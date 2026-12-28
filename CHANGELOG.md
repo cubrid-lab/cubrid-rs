@@ -28,6 +28,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   row. They are now `Value::Collection` (#99).
 - A bound value in a select list, as in `SELECT ?`, came back as undecoded bytes. It now
   has the type that was bound (#99).
+- A reply that could not be decoded left its query handle open on the server, which ended
+  the session after about a thousand of them. The clients now close the handle.
 - A value whose length does not fit its type is an error (#99).
 
 ### Added
