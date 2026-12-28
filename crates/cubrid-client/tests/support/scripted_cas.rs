@@ -78,6 +78,8 @@ pub fn in_transaction(reply: &str) -> String {
 
 /// Function codes of the requests that the tests expect.
 pub const END_TRAN: u8 = 1;
+/// Recorded for an END_TRAN that rolls back, so `END_TRAN` in a test means COMMIT.
+pub const ROLLED_BACK: u8 = 101;
 pub const PREPARE: u8 = 2;
 pub const EXECUTE: u8 = 3;
 pub const CLOSE_HANDLE: u8 = 6;
@@ -136,7 +138,11 @@ pub fn start(replies: &[&str]) -> Peer {
             if sock.read_exact(&mut body).is_err() || body[0] == 31 {
                 break; // 31 is CON_CLOSE
             }
-            codes.push(body[0]);
+            // The argument of END_TRAN follows the code and a length: 1 commits, 2 rolls back.
+            codes.push(match body[0] {
+                END_TRAN if body[5] != 1 => ROLLED_BACK,
+                code => code,
+            });
             let Some(reply) = replies.next() else { break };
             match body[0] {
                 // The handle follows CAS_INFO in the reply that opens it.

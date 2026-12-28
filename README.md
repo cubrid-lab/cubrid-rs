@@ -152,7 +152,8 @@ the value of a `CALL`, the server has already committed the work, so do not repe
 When a row of a `SELECT` cannot be decoded, the remaining rows are not fetched. With
 auto-commit on, the client then sends the COMMIT too, so that no table stays locked, and
 returns the decoding error. If that COMMIT fails, `in_transaction()` returns `true` or the
-client is closed.
+client is closed. The COMMIT is also sent when the server refuses to return the rows of a
+statement that ran, so check what a `CALL` changed before you repeat it after an error.
 
 ## DSN Format
 

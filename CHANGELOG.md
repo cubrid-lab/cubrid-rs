@@ -31,7 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `execute`.
 - After a row that cannot be decoded, the server kept the transaction and its table locks
   open until the next request on the session, although auto-commit was on. The clients now
-  end the transaction and still return the decoding error.
+  send a COMMIT too and still return the decoding error. If that COMMIT fails,
+  `in_transaction()` returns `true` or the client is closed.
 - `SET`, `MULTISET` and `SEQUENCE` columns were decoded as their element type, so a
   `SET(INT)` came back as one meaningless `INT` and could shift or break the rest of the
   row. They are now `Value::Collection` (#99). A collection inside a collection, which a
