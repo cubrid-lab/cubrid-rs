@@ -1720,6 +1720,83 @@ fn test_object_values_round_trip() {
     client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
 }
 
+/// The server gives an expression with a bound value no column type and puts the type in
+/// front of each value. Query builders send such statements for `id + 1`.
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_expressions_with_bound_values_keep_their_type() {
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    let table = "rs_expressions_99";
+    client
+        .execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
+        .unwrap();
+    client
+        .execute(
+            &format!(
+                "CREATE TABLE {table} (k INT, id INT, s SMALLINT, b BIGINT, f FLOAT, d DOUBLE, \
+                 n NUMERIC(5,2), v VARCHAR(5), dt DATE)"
+            ),
+            &[],
+        )
+        .unwrap();
+    client
+        .execute(
+            &format!(
+                "INSERT INTO {table} VALUES \
+                 (1, 5, 6, 7, 1.5, 2.5, 1.25, '한', DATE'2024-01-31'), (2, 6, {})",
+                ["NULL"; 7].join(", ")
+            ),
+            &[],
+        )
+        .unwrap();
+    let one = Value::Int(1);
+    let next_day = Value::Date {
+        year: 2024,
+        month: 2,
+        day: 1,
+    };
+    for (expression, bound, expected) in [
+        ("id + ?", &one, [Value::Int(6), Value::Int(7)]),
+        ("? - id", &one, [Value::Int(-4), Value::Int(-5)]),
+        ("s + ?", &one, [Value::Int(7), Value::Null]),
+        ("b + ?", &one, [Value::Long(8), Value::Null]),
+        ("f + ?", &one, [Value::Float(2.5), Value::Null]),
+        ("d + ?", &one, [Value::Double(3.5), Value::Null]),
+        ("n + ?", &one, [Value::from("2.25"), Value::Null]),
+        ("dt + ?", &one, [next_day, Value::Null]),
+        ("COALESCE(s, ?)", &one, [Value::Int(6), Value::Int(1)]),
+        (
+            "COALESCE(v, ?)",
+            &Value::from("없음"),
+            [Value::from("한"), Value::from("없음")],
+        ),
+        ("id + ?", &Value::Null, [Value::Null, Value::Null]),
+    ] {
+        // The column after the expression shows that nothing was shifted.
+        let sql = format!("SELECT {expression}, k FROM {table} ORDER BY k");
+        let result = client.query(&sql, std::slice::from_ref(bound)).unwrap();
+        assert_eq!(result.columns[0].column_type, DataType::Null, "{sql}");
+        let [first, second] = expected;
+        assert_eq!(
+            result.rows,
+            [[first, Value::Int(1)], [second, Value::Int(2)]],
+            "{sql}"
+        );
+    }
+    for (aggregate, expected, over_no_row) in [
+        ("SUM(id * ?)", Value::Int(22), Value::Null),
+        ("MAX(id + ?)", Value::Int(8), Value::Null),
+        ("SUM(b * ?)", Value::Long(14), Value::Null),
+    ] {
+        for (condition, expected) in [("k > 0", expected), ("k < 0", over_no_row)] {
+            let sql = format!("SELECT {aggregate} FROM {table} WHERE {condition}");
+            let result = client.query(&sql, &[Value::Int(2)]).unwrap();
+            assert_eq!(result.rows, [[expected]], "{sql}");
+        }
+    }
+    client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
+}
+
 /// The server ends a session that leaves too many handles open. That took 884 to 1505 of
 /// these queries on 10.2, 11.0, 11.2 and 11.4.
 #[test]

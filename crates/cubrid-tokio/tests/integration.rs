@@ -1601,6 +1601,39 @@ async fn test_async_get_isolation_level_returns_the_level_that_was_set() {
     client.ping().await.unwrap();
 }
 
+/// The server gives an expression with a bound value no column type and puts the type in
+/// front of each value.
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_expressions_with_bound_values_keep_their_type() {
+    let mut client = Client::connect(&test_dsn()).await.unwrap();
+    let table = "rs_expressions_99_async";
+    for sql in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id INT, v VARCHAR(5))"),
+        format!("INSERT INTO {table} VALUES (1, '한'), (NULL, NULL)"),
+    ] {
+        client.execute(&sql, &[]).await.unwrap();
+    }
+    let sql = format!("SELECT id + ?, COALESCE(v, ?) FROM {table} ORDER BY id DESC");
+    let bound = [Value::Int(1), Value::from("없음")];
+    let result = client.query(&sql, &bound).await.unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            [Value::Int(2), Value::from("한")],
+            [Value::Null, Value::from("없음")]
+        ]
+    );
+    let sql = format!("SELECT SUM(id * ?) FROM {table}");
+    let result = client.query(&sql, &[Value::Int(2)]).await.unwrap();
+    assert_eq!(result.rows, [[Value::Int(2)]]);
+    client
+        .execute(&format!("DROP TABLE {table}"), &[])
+        .await
+        .unwrap();
+}
+
 /// The server ends a session that leaves too many handles open. That took 884 to 1505 of
 /// these queries on 10.2, 11.0, 11.2 and 11.4.
 #[tokio::test]

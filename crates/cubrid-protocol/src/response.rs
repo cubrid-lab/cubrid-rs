@@ -49,7 +49,8 @@ fn checked_count_in(
 ///
 /// Either one byte with the type, or `[0x80 | collection << 5 | charset] [u8 type]`. In the
 /// second form a collection's type is in the first byte, and the second byte is the type of
-/// its elements.
+/// its elements. The server picks the form by the protocol version that the client announced:
+/// two bytes from 7 on, which these clients announce, and one byte before.
 fn parse_type(reader: &mut PacketReader<'_>) -> Result<DataType, ProtocolError> {
     let first = reader.parse_byte()?;
     let code = if first & 0x80 == 0 {
@@ -184,7 +185,8 @@ fn parse_collection(
 ) -> Result<Value, ProtocolError> {
     let code = reader.parse_byte()?;
     let element_type = DataType::from_u8(code).ok_or(ProtocolError::UnsupportedType(code))?;
-    // A server never nests collections. Refusing them also bounds the recursion.
+    // A plain `SEQUENCE` column can hold collections. They are not supported: refusing them
+    // bounds the recursion.
     if element_type.is_collection() {
         return Err(ProtocolError::UnsupportedType(code));
     }
@@ -383,7 +385,9 @@ fn read_unchecked(
 /// ```
 ///
 /// For CALL/SP statement types or when the column type is NULL, which is the case for a
-/// bound value in a select list, the value starts with its own type (see `parse_type`).
+/// bound value and for many expressions with one (`SELECT id + ?`), a value that is not NULL
+/// starts with its own type (see `parse_type`). JSON from `CALL` and `EVALUATE` is the
+/// exception: it comes without a type. Its first character is never a type, so it is an error.
 pub fn parse_row_data(
     reader: &mut PacketReader<'_>,
     tuple_count: i32,
@@ -1678,13 +1682,103 @@ mod tests {
         );
     }
 
+    fn from_hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The replies to PREPARE and EXECUTE of `SELECT id + ?, SUM(id * ?) OVER (),
+    /// COALESCE(NULL, ?), ? + NULL FROM t` with `id` 2 and the values 1, 2, '한' and 1.
+    #[test]
+    fn an_expression_with_a_bound_value_carries_its_own_type() {
+        let prepared = from_hex(
+            "01fffffb00000008ffffffff1500000004000000000480000000000000000000000869642b203f3a30\
+             0000000001000000000100000000000100000000000000008000000000000000000000167375\
+             6d2869642a203f3a312029206f7665722028290000000001000000000100000000000100000000\
+             00000000800000000000000000000016636f616c65736365286e756c6c2c20203f3a3220290000\
+             0000010000000001000000000001000000000000000080000000000000000000000a3f3a33202b\
+             6e756c6c000000000100000000010000000000010000000000000000",
+        );
+        let executed = from_hex(
+            "00fffffb0000000100000000011500000001000000000000000000000000000000\
+             0000fffffffe000000000000000100000001000000000000000000000006850800000003\
+             00000006850800000004000000068501ed959c00ffffffff01",
+        );
+        let (statement, _) = parse_prepare(&prepared).unwrap();
+        let types: Vec<_> = statement.columns.iter().map(|c| c.column_type).collect();
+        assert_eq!(types, [DataType::Null; 4]);
+        let (result, _) = parse_execute(
+            &executed,
+            &statement.columns,
+            statement.statement_type,
+            CAS_PROTOCOL_VERSION.into(),
+        )
+        .unwrap();
+        assert_eq!(
+            result.rows,
+            [[Value::Int(3), Value::Int(4), Value::from("한"), Value::Null]]
+        );
+    }
+
+    /// Values of `SELECT <column> + ?`. The low bits of the first byte are the charset: 5 is
+    /// UTF-8, and 3 was recorded from CUBRID 10.2. The other bytes are from 11.4. The one-byte form
+    /// was recorded with a client that announced protocol version 6.
+    #[test]
+    fn a_value_with_its_own_type_has_one_or_two_type_bytes() {
+        let cases: [(&[u8], Value); 9] = [
+            (&[0x85, 8, 0, 0, 0, 2], Value::Int(2)),
+            (&[0x83, 8, 0, 0, 0, 2], Value::Int(2)),
+            (&[8, 0, 0, 0, 2], Value::Int(2)),
+            (&[0x85, 21, 0, 0, 0, 0, 0, 0, 0, 4], Value::Long(4)),
+            (&[0x85, 11, 0x40, 0x20, 0, 0], Value::Float(2.5)),
+            (
+                &[0x85, 12, 0x40, 0x0C, 0, 0, 0, 0, 0, 0],
+                Value::Double(3.5),
+            ),
+            (&[0x85, 7, 0x32, 0x2E, 0x32, 0x35, 0], Value::from("2.25")),
+            (&[0x85, 2, 0x61, 0], Value::from("a")),
+            (
+                &[0x85, 13, 0x07, 0xE8, 0, 1, 0, 3],
+                Value::Date {
+                    year: 2024,
+                    month: 1,
+                    day: 3,
+                },
+            ),
+        ];
+        for (bytes, expected) in cases {
+            let row = decode_row(&[(&[0x80, 0], bytes)]).unwrap();
+            assert_eq!(row, [expected], "{bytes:?}");
+        }
+    }
+
+    /// `EVALUATE JSON_OBJECT('a', 1)`: the server sends the text without a type in front of
+    /// it. No JSON text starts with a byte that is a type code.
+    #[test]
+    fn json_without_a_type_is_an_error() {
+        let fetched = from_hex(
+            "00fffffb00000000000000010000000100000000000000000000\
+             00087b2261223a317d0001",
+        );
+        let error =
+            parse_fetch(&fetched, &[column_of(&[0x85, 0])], StatementType::Evaluate).unwrap_err();
+        assert!(matches!(error, ProtocolError::UnsupportedType(b'{')));
+        for first in b"{[\"-0123456789tfn" {
+            assert_eq!(DataType::from_u8(*first), None);
+        }
+    }
+
     #[test]
     fn values_that_do_not_match_their_type_are_errors() {
-        let cases: [(&[u8], &[u8]); 8] = [
+        let cases: [(&[u8], &[u8]); 10] = [
             (&[8], &[0, 0, 0, 1, 0]),                       // INT with 5 bytes
             (&[9], &[0, 0, 0, 1]),                          // SMALLINT with 4 bytes
             (&[0], &[99, 1]),                               // unknown type
             (&[0], &[0x80]),                                // type cut short
+            (&[0], &[0x85, 8, 0, 0]),                       // own type INT with 2 bytes
+            (&[0], &[8, 0, 0]),                             // the same after one type byte
             (&[0xA0, 8], &[8, 0x7F, 0xFF, 0xFF, 0xFF]),     // impossible count
             (&[0xA0, 8], &[8, 0, 0, 0, 0, 1]),              // bytes left over
             (&[0xA0, 8], &[16, 0, 0, 0, 1, 0, 0, 0, 1, 8]), // nested collection
