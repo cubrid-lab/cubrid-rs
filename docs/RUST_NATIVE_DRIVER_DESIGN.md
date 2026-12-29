@@ -80,7 +80,7 @@ connect plus handshake, and each request/response exchange.
 | `SyncPool` could lend after close | #95 (fixed) | medium |
 | No pool acquisition timeout or fair waiting | #96 (fixed) | medium |
 | Idle sessions are not validated | #97 (fixed, opt-in) | medium |
-| No transaction guard; statement drop leaves the server handle | #98 ([proposal](adr/0006-borrowed-transactions-and-statements.md)) | medium |
+| No transaction guard; statement drop leaves the server handle | #98 ([design](adr/0006-borrowed-transactions-and-statements.md)) | medium |
 | LOB, collection and OID values are undecoded | #99 (fixed) | low |
 | No JDBC semantic comparison | #100 | low |
 

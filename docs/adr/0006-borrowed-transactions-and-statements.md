@@ -1,6 +1,6 @@
 # ADR 0006: Transactions and statements borrow the connection
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-29)
 - **Date:** 2026-12-28
 - **Decision scope:** New transaction and statement types of `cubrid-client` and `cubrid-tokio`. The existing functions stay.
 - **Prerequisites:** [ADR 0003](0003-native-architecture-boundaries.md) (a connection owns its session, transaction and handles), [ADR 0001](0001-release-governance.md) (versioning)
@@ -92,7 +92,7 @@ impl BorrowedStatement<'_> {
 
 ## Verification / acceptance criteria
 
-- [ ] Maintainer accepts this ADR in a reviewed pull request before implementation starts.
+- [x] Maintainer accepts this ADR in a reviewed pull request before implementation starts. — *yeongseon, 2026-12-29, [#122](https://github.com/cubrid-lab/cubrid-rs/pull/122)*
 - [ ] Compile-fail tests: the client cannot be used while a transaction or a borrowed statement lives, and neither can be used after `commit`, `rollback` or `close`.
 - [ ] `Send` and `Sync` of the new types are pinned in `cubrid-pool/tests/auto_traits.rs`.
 - [ ] Offline, both clients: drop after an error, a refused COMMIT, a lost COMMIT reply, a failed owed ROLLBACK, and a dropped `commit` future. The request list shows that nothing is replayed.
@@ -107,4 +107,4 @@ impl BorrowedStatement<'_> {
 - Sync client: [`crates/cubrid-client/src/lib.rs`](../../crates/cubrid-client/src/lib.rs). Tokio client: [`crates/cubrid-tokio/src/lib.rs`](../../crates/cubrid-tokio/src/lib.rs)
 - Lease cleanup: [`crates/cubrid-pool/src/lib.rs`](../../crates/cubrid-pool/src/lib.rs)
 
-**This is a proposal. None of these types exists yet.**
+**None of these types exists yet.** The implementation is tracked in [#98](https://github.com/cubrid-lab/cubrid-rs/issues/98).
