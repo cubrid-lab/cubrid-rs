@@ -186,7 +186,8 @@ query that fetches several batches may take longer overall. It expires as
 session is then retired (`is_closed()` is true, so pools discard it) and nothing
 is replayed: after a timed-out write or commit the outcome is unknown. Raise it
 for statements that legitimately run long. In the sync client, DNS resolution is
-not covered.
+not covered. If the host name has several addresses, they are tried in turn within
+the same deadline, and the error of the last attempt is returned.
 
 ## TLS
 

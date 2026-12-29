@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, ToSocketAddrs};
 
 use cubrid_protocol::constants::SIZE_CAS_INFO;
 use cubrid_protocol::frame::{checked_frame_len, FRAME_PREALLOC_LIMIT};
@@ -42,8 +42,13 @@ pub(crate) async fn bounded<T>(
 impl AsyncConnection {
     /// Connect to host:port with optional timeout.
     pub async fn connect(host: &str, port: u16, timeout: Duration) -> Result<Self, Error> {
-        let addr = format!("{host}:{port}");
-        let stream = bounded(timeout, async { Ok(TcpStream::connect(&addr).await?) }).await?;
+        Self::connect_any(format!("{host}:{port}"), timeout).await
+    }
+
+    /// Connect to the first address that accepts. Tokio tries them in turn, and `timeout`
+    /// covers all attempts together.
+    async fn connect_any(addrs: impl ToSocketAddrs, timeout: Duration) -> Result<Self, Error> {
+        let stream = bounded(timeout, async { Ok(TcpStream::connect(addrs).await?) }).await?;
 
         // Disable Nagle's algorithm for low latency
         stream.set_nodelay(true)?;
@@ -209,6 +214,28 @@ mod tests {
         let mut conn_info = [0u8; SIZE_CAS_INFO];
         conn_info.copy_from_slice(&info);
         assert_eq!(conn_info, [0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    /// The same contract as in the sync client: a refused address is followed by the next.
+    #[tokio::test]
+    async fn a_refused_address_is_followed_by_the_next_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listening = listener.local_addr().unwrap();
+        // The port belongs to a socket that does not listen, so it refuses connections.
+        let socket = TcpStream::connect(listening).await.unwrap();
+        let refused = socket.local_addr().unwrap();
+        for timeout in [Duration::ZERO, Duration::from_secs(5)] {
+            AsyncConnection::connect_any(&[refused, listening][..], timeout)
+                .await
+                .unwrap();
+            let result = AsyncConnection::connect_any(&[refused, refused][..], timeout).await;
+            match result.err() {
+                Some(Error::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused)
+                }
+                other => panic!("expected a refused connection, got {other:?}"),
+            }
+        }
     }
 
     /// Serve `bytes` to the first client that connects, then close.
