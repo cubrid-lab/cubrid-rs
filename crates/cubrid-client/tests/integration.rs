@@ -1720,6 +1720,85 @@ fn test_object_values_round_trip() {
     client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
 }
 
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_call_and_evaluate_return_their_value() {
+    let mut client = Client::connect(&test_dsn()).expect("connect");
+    for (sql, expected) in [
+        ("EVALUATE 1 + 1", Value::Int(2)),
+        ("EVALUATE CAST('1.50' AS NUMERIC(5,2))", Value::from("1.50")),
+        ("EVALUATE NULL", Value::Null),
+        (
+            "CALL find_user('no such user') ON CLASS db_user",
+            Value::Null,
+        ),
+    ] {
+        let direct = client.query(sql, &[]).unwrap();
+        assert_eq!(direct.rows, [[expected.clone()]], "{sql}");
+        let mut stmt = client.prepare(sql).unwrap();
+        for _ in 0..2 {
+            let prepared = stmt.query_with(&mut client, &[]).unwrap();
+            assert_eq!(prepared.rows, [[expected.clone()]], "{sql}");
+        }
+        stmt.close(&mut client).unwrap();
+    }
+    let bound = client.query("EVALUATE ? + 1", &[Value::Int(41)]).unwrap();
+    assert_eq!(bound.rows, [[Value::Int(42)]]);
+
+    // The server sends JSON from EVALUATE without a type, and from SELECT as text.
+    let json = "JSON_OBJECT('a', 1)";
+    let error = client.query(&format!("EVALUATE {json}"), &[]).unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported data type: 123"),
+        "{error}"
+    );
+    let text = client.query(&format!("SELECT {json}"), &[]).unwrap();
+    assert_eq!(text.rows, [[Value::from("{\"a\":1}")]]);
+
+    let user = "CALL find_user('public') ON CLASS db_user";
+    let user = client.query(user, &[]).unwrap();
+    assert!(matches!(user.rows[0][0], Value::Oid(_)), "{user:?}");
+}
+
+/// The server leaves a `CALL` uncommitted until its row is fetched, also with auto-commit
+/// on. `CALL add_user` is a write that every supported version has without a stored
+/// procedure server.
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_call_is_committed_in_auto_commit_mode() {
+    let mut other = Client::connect(&test_dsn()).expect("connect");
+    let find = "SELECT 1 FROM db_user WHERE name = UPPER(?)";
+    for mode in ["direct", "prepared", "query", "manual"] {
+        let user = format!("rs_call_{mode}");
+        let drop_user = format!("DROP USER {user}");
+        let _ = other.execute(&drop_user, &[]); // left by an interrupted run
+
+        let mut client = Client::connect(&test_dsn()).expect("connect");
+        let call = format!("CALL add_user('{user}', '') ON CLASS db_user");
+        match mode {
+            "query" => {
+                client.query(&call, &[]).unwrap();
+            }
+            "prepared" => {
+                let mut stmt = client.prepare(&call).unwrap();
+                stmt.execute(&mut client, &[]).unwrap();
+            }
+            _ => {
+                client.set_auto_commit(mode != "manual");
+                client.execute(&call, &[]).unwrap();
+            }
+        }
+        assert_eq!(client.in_transaction(), mode == "manual");
+        client.close().unwrap();
+
+        let found = other.query(find, &[Value::from(user.as_str())]).unwrap();
+        assert_eq!(found.len(), usize::from(mode != "manual"), "{mode}");
+        if mode != "manual" {
+            other.execute(&drop_user, &[]).unwrap();
+        }
+    }
+}
+
 /// The server gives an expression with a bound value no column type and puts the type in
 /// front of each value. Query builders send such statements for `id + 1`.
 #[test]
@@ -1814,4 +1893,69 @@ fn test_rows_that_cannot_be_decoded_do_not_use_up_the_session() {
         );
     }
     client.ping().unwrap();
+}
+
+/// The server commits a statement with rows after the last row was fetched. When a row
+/// cannot be decoded, the rest is not fetched, so the client has to end the transaction:
+/// otherwise the lock on the table stays, and no other session can alter it.
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_a_row_that_cannot_be_decoded_does_not_keep_the_table_locked() {
+    let table = test_table("undecodable_lock");
+    let mut other = Client::connect(&test_dsn()).unwrap();
+    for sql in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id INT, s SEQUENCE, v VARCHAR(3000))"),
+        format!(
+            "INSERT INTO {table} SELECT ROWNUM, {{1}}, REPEAT('x', 3000) FROM db_attribute \
+             WHERE ROWNUM <= 300"
+        ),
+        "SET TRANSACTION LOCK TIMEOUT 1".to_string(),
+    ] {
+        other.execute(&sql, &[]).unwrap();
+    }
+
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    let direct = format!("SELECT id, s, v FROM {table} ORDER BY id");
+    let bound = format!("SELECT id, s, v FROM {table} WHERE id > ? ORDER BY id");
+    // The first row comes with the reply to the statement, row 250 with a later FETCH.
+    for bad in [1, 250] {
+        let nest = format!("UPDATE {table} SET s = IF(id = {bad}, {{{{1}}}}, {{1}})");
+        other.execute(&nest, &[]).unwrap();
+        for mode in ["query", "bound query", "execute", "bound execute"] {
+            let result = match mode {
+                "query" => client.query(&direct, &[]).map(|_| ()),
+                "bound query" => client.query(&bound, &[Value::Int(0)]).map(|_| ()),
+                "execute" => client.execute(&direct, &[]).map(|_| ()),
+                _ => client.execute(&bound, &[Value::Int(0)]).map(|_| ()),
+            };
+            // `execute` does not fetch, so it never sees the later row.
+            if bad == 1 || mode.ends_with("query") {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("unsupported data type: 18"),
+                    "{mode}: {error}"
+                );
+            } else {
+                result.unwrap();
+            }
+            let alter = format!("ALTER TABLE {table} MODIFY COLUMN v VARCHAR(3000)");
+            if let Err(error) = other.execute(&alter, &[]) {
+                panic!("{mode}, row {bad}: the table is still locked: {error}");
+            }
+        }
+    }
+
+    // With auto-commit off the transaction stays the caller's.
+    client.set_auto_commit(false);
+    client
+        .execute(&format!("INSERT INTO {table} (id) VALUES (301)"), &[])
+        .unwrap();
+    client.query(&direct, &[]).unwrap_err();
+    assert!(client.in_transaction());
+    client.rollback().unwrap();
+    let inserted = format!("SELECT id FROM {table} WHERE id = 301");
+    let inserted = other.query(&inserted, &[]).unwrap();
+    assert!(inserted.is_empty());
+    other.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
 }

@@ -82,14 +82,14 @@ connect plus handshake, and each request/response exchange.
 | Idle sessions are not validated | #97 (fixed, opt-in) | medium |
 | No transaction guard; statement drop leaves the server handle | #98 ([design](adr/0006-borrowed-transactions-and-statements.md)) | medium |
 | LOB, collection and OID values are undecoded | #99 (fixed) | low |
-| No JDBC semantic comparison | #100 | low |
+| No JDBC semantic comparison | #100 (fixed, run by hand) | low |
 
 ## Test strategy
 
 Codec unit tests and deterministic mutation tests; offline CAS peers shared by the
 sync and Tokio clients (deadlines, replay, TLS); Tokio cancellation and pool
 tests; live suites on 11.4 in CI and on 11.4, 11.2 and 11.0 in the release
-preflight. JDBC comparison is optional and not yet built (#100).
+preflight. Comparison with JDBC is optional and run by hand (`scripts/jdbc_compare.sh`).
 
 ## Release compatibility
 

@@ -67,6 +67,35 @@ CUBRID_TLS_URL='cubrid://dba:@localhost:33115/testdb?ssl=true&ssl_ca=/tmp/cubrid
   cargo test --workspace --all-features --test tls -- --ignored
 ```
 
+## Comparison with JDBC
+
+`scripts/jdbc_compare.sh` runs the same statements with the CUBRID JDBC driver and with
+`cubrid-client`, and compares column types, values, row counts and error codes. It is
+optional and not part of `cargo test` or CI. It needs a JDK (11 or later), a live server
+with a disposable database, and the JDBC driver, which every CUBRID server contains:
+
+```sh
+docker cp -L <container>:/home/cubrid/CUBRID/jdbc/cubrid_jdbc.jar /tmp/cubrid_jdbc.jar
+scripts/jdbc_compare.sh /tmp/cubrid_jdbc.jar localhost:33000/testdb
+```
+
+The statements are in `crates/cubrid-client/tests/jdbc/cases.txt`. Accepted differences are
+in `expected_differences.txt` next to it, each with its reason; any other difference, and a
+listed one that is gone, fails the run. JDBC is evidence here and not a specification: when
+the two drivers differ, find out what the server sent before changing either side.
+
+The output starts with the versions of Java, the JDBC driver, the server and this
+repository. Runs on 2026-12-28, with 73 statements and the 4 listed differences each:
+
+| Server | JDBC driver |
+|:---|:---|
+| 11.4.7.1995 | 11.3.1.0050 |
+| 11.2.9.0866 | 11.2.1.0040 |
+| 11.0.17.0452 | 11.0.17.0452 |
+| 10.2.19.9052 | 10.2.19.9052 |
+
+Bound parameters, transaction outcomes and the Tokio client are not compared.
+
 ## Test layout
 
 | Suite | Contract | Needs |
@@ -74,7 +103,7 @@ CUBRID_TLS_URL='cubrid://dba:@localhost:33115/testdb?ssl=true&ssl_ca=/tmp/cubrid
 | `cubrid-client/tests/integration.rs` | blocking transport against a server | `CUBRID_TEST_URL` |
 | `cubrid-tokio/tests/integration.rs` | Tokio transport against a server | `CUBRID_TEST_URL` |
 | `cubrid-pool/tests/integration.rs` | lease, reset and capacity behaviour | `CUBRID_DSN` |
-| `*/tests/{deadline,replay,tls,undecodable}.rs` | the same offline peer against each client | nothing |
+| `*/tests/{call,deadline,replay,tls,undecodable}.rs` | the same offline peer against each client | nothing |
 
 The sync and Tokio suites deliberately repeat scenarios: they exercise different
 code. Share only what must be identical for both, namely the offline peers under

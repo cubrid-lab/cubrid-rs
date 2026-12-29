@@ -1,0 +1,91 @@
+# Statements that scripts/jdbc_compare.sh runs with the CUBRID JDBC driver and with this
+# driver. Each line is `name: SQL`. A `setup` statement has to succeed and is not compared.
+# Names are unique: expected_differences.txt refers to them.
+
+setup: DROP TABLE IF EXISTS rs_jdbc_child, rs_jdbc
+setup: CREATE TABLE rs_jdbc (id INT PRIMARY KEY, name VARCHAR(10) NOT NULL)
+setup: CREATE TABLE rs_jdbc_child (id INT, FOREIGN KEY (id) REFERENCES rs_jdbc (id))
+setup: INSERT INTO rs_jdbc VALUES (1, 'one'), (2, 'two')
+
+null int: SELECT CAST(NULL AS INT)
+null varchar: SELECT CAST(NULL AS VARCHAR(5))
+null numeric: SELECT CAST(NULL AS NUMERIC(5,2))
+null datetime: SELECT CAST(NULL AS DATETIME)
+null varbit: SELECT CAST(NULL AS BIT VARYING(16))
+null set: SELECT CAST(NULL AS SET(INT))
+null without a type: SELECT NULL
+null among rows: SELECT NULLIF(id, 1) FROM rs_jdbc ORDER BY id
+
+smallint limits: SELECT CAST(-32768 AS SMALLINT), CAST(32767 AS SMALLINT)
+int limits: SELECT CAST(-2147483648 AS INT), 2147483647
+bigint limits: SELECT CAST(-9223372036854775808 AS BIGINT), CAST(9223372036854775807 AS BIGINT)
+count: SELECT COUNT(*) FROM rs_jdbc
+float: SELECT CAST(0.1 AS FLOAT), CAST(-1.5 AS FLOAT), CAST(3.4028234e38 AS FLOAT)
+double: SELECT CAST(0.1 AS DOUBLE), 1e-300, CAST(1.7976931348623157e308 AS DOUBLE)
+monetary: SELECT CAST(12.34 AS MONETARY)
+numeric scale: SELECT CAST(1.5 AS NUMERIC(10,4)), CAST(-0.001 AS NUMERIC(10,3)), CAST(0 AS NUMERIC(10,2))
+numeric 38 digits: SELECT CAST('-12345678901234567890123456789012345678' AS NUMERIC(38,0))
+numeric all scale: SELECT CAST('0.12345678901234567890123456789012345678' AS NUMERIC(38,38))
+numeric literal: SELECT 1.10, 100000000000000000000
+integer division: SELECT 7 / 2, -7 / 2, 7.0 / 2
+
+date: SELECT DATE'2024-02-29', DATE'0001-01-01', DATE'9999-12-31'
+date before 1582-10-15: SELECT DATE'1582-10-04', DATE'1500-02-28'
+date zero: SELECT CAST('0000-00-00' AS DATE)
+time: SELECT TIME'00:00:00', TIME'23:59:59'
+timestamp: SELECT TIMESTAMP'1970-01-02 00:00:00', TIMESTAMP'2038-01-19 03:14:07'
+timestamp zero: SELECT CAST('0000-00-00 00:00:00' AS TIMESTAMP)
+datetime: SELECT DATETIME'2024-02-29 23:59:59.999', DATETIME'0001-01-01 00:00:00.000', DATETIME'9999-12-31 23:59:59.001'
+datetime zero: SELECT CAST('0000-00-00 00:00:00' AS DATETIME)
+datetimetz offset: SELECT DATETIMETZ'2024-07-01 12:34:56.789 +09:00', DATETIMETZ'2024-07-01 12:34:56.789 -03:30'
+datetimetz region: SELECT DATETIMETZ'2024-07-01 12:34:56.789 America/New_York', DATETIMETZ'2024-01-01 12:34:56.789 America/New_York'
+timestamptz: SELECT TIMESTAMPTZ'2024-07-01 12:34:56 Asia/Seoul', TIMESTAMPTZ'2024-07-01 12:34:56 +00:00'
+datetimeltz: SELECT CAST(DATETIMETZ'2024-07-01 12:34:56.789 +09:00' AS DATETIMELTZ)
+timestampltz: SELECT CAST(TIMESTAMPTZ'2024-07-01 12:34:56 +09:00' AS TIMESTAMPLTZ)
+date arithmetic: SELECT DATE'2024-03-01' - DATE'2024-02-01', DATE'2024-02-28' + 2
+
+char padding: SELECT CAST('ab' AS CHAR(5))
+varchar: SELECT 'a b', CAST('' AS VARCHAR(5))
+varchar unicode: SELECT _utf8'한글 é 😀'
+varchar control characters: SELECT CHR(9) || CHR(10) || '\'
+nchar: SELECT CAST(N'ab' AS NCHAR(4)), CAST(N'ab' AS NCHAR VARYING(4))
+enum: SELECT CAST('b' AS ENUM('a', 'b'))
+json: SELECT JSON_OBJECT('a', 1)
+
+bit: SELECT B'1', B'10000001', X'00ff80'
+bit padding: SELECT CAST(X'ab' AS BIT(16))
+varbit: SELECT CAST(X'00ff80' AS BIT VARYING(100)), CAST(B'101' AS BIT VARYING(100))
+blob: SELECT BIT_TO_BLOB(X'00ff80')
+clob: SELECT CHAR_TO_CLOB('text')
+
+set: SELECT SET{3, 1, 2, 2}
+multiset: SELECT MULTISET{3, 1, 2, 2}
+sequence: SELECT SEQUENCE{3, 1, 2, 2}
+collection of varchar: SELECT SET{'b', 'a'}
+collection of numeric: SELECT SEQUENCE{1.5, 2.25}
+collection of datetime: SELECT SEQUENCE{DATETIME'2024-02-29 23:59:59.999'}
+collection of varbit: SELECT SEQUENCE{X'00ff', X'01'}
+collection with null: SELECT SEQUENCE{1, NULL, 3}
+collection empty: SELECT CAST({} AS SET(INT)), CAST({} AS SEQUENCE(INT))
+collection of mixed types: SELECT SEQUENCE{1, 'a'}
+
+no rows: SELECT id FROM rs_jdbc WHERE id < 0
+insert two rows: INSERT INTO rs_jdbc VALUES (3, 'three'), (4, 'four')
+update three rows: UPDATE rs_jdbc SET name = 'x' WHERE id > 1
+update no rows: UPDATE rs_jdbc SET name = 'x' WHERE id < 0
+delete: DELETE FROM rs_jdbc WHERE id = 4
+
+error syntax: SELEC 1
+error unknown table: SELECT * FROM rs_jdbc_none
+error unknown column: SELECT nothing FROM rs_jdbc
+error duplicate key: INSERT INTO rs_jdbc VALUES (1, 'again')
+error not null: INSERT INTO rs_jdbc VALUES (9, NULL)
+error foreign key: INSERT INTO rs_jdbc_child VALUES (99)
+error too long: INSERT INTO rs_jdbc VALUES (9, '12345678901')
+error overflow: SELECT CAST(100000 AS SMALLINT)
+error division by zero: SELECT 1 / 0
+error bad date: SELECT CAST('2023-02-29' AS DATE)
+error subquery with two rows: SELECT (SELECT id FROM rs_jdbc)
+error table exists: CREATE TABLE rs_jdbc (id INT)
+
+setup: DROP TABLE rs_jdbc_child, rs_jdbc
