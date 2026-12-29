@@ -11,7 +11,7 @@ flowchart TD
     B --> D[cubrid-client/\nSync client - std::net::TcpStream]
     D --> D1[src/lib.rs\nClient, Transaction, BorrowedStatement, Statement, Dsn]
     B --> E[cubrid-tokio/\nAsync client - tokio::net::TcpStream]
-    E --> E1[src/lib.rs\nClient, Statement]
+    E --> E1[src/lib.rs\nClient, Transaction, BorrowedStatement, Statement]
     B --> F[cubrid-pool/\nConnection pooling]
     F --> F1[src/lib.rs\nSyncPool, AsyncPool, PoolConfig]
     B --> H[*/tests/\nOffline peers and live suites]

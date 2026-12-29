@@ -120,9 +120,8 @@ replace a dead one, at the cost of one round trip per checkout.
 
 ## Transactions
 
-The sync client has a `Transaction` type. It borrows the client, so nothing else can use the
-connection meanwhile, and it is rolled back unless it is committed. This is the recommended
-way to run a transaction:
+A `Transaction` borrows the client, so nothing else can use the connection meanwhile, and it
+is rolled back unless it is committed. This is the recommended way to run a transaction:
 
 ```rust,no_run
 use cubrid_client::{Client, Error};
@@ -136,24 +135,38 @@ fn transfer(client: &mut Client) -> Result<(), Error> {
 }
 ```
 
+In the Tokio client, `transaction()` is the same and the other functions are async.
+
 - Auto-commit is off inside the transaction. Afterwards the mode from before is restored.
 - `transaction()` returns an error while the session may hold an open transaction.
-- `drop` sends the ROLLBACK and waits for the reply, at most the DSN `timeout`. With
-  `timeout=0` it can wait forever. If the ROLLBACK fails, the client is closed, and the
-  server rolls back.
-- If the server refuses the COMMIT, the work is rolled back. If the reply is lost, the
-  client is closed and the outcome is unknown. Nothing is sent twice.
+- If the server refuses the COMMIT, the work is rolled back. If the reply is lost, or the
+  Tokio future is dropped while it waits for it, the client is closed and the outcome is
+  unknown. Nothing is sent twice.
 
-`set_auto_commit(false)` with `commit` and `rollback` still works in both clients, and the
-Tokio client has only these. There, roll back on every error path before you turn auto-commit
-on again: otherwise the next statement commits the abandoned work too.
+What `drop` does without a `commit` differs:
+
+| Client | `drop` |
+|:---|:---|
+| sync | sends the ROLLBACK and waits for the reply, at most the DSN `timeout`; with `timeout=0` it can wait forever |
+| Tokio | cannot wait: the ROLLBACK is sent before the next request on that client |
+
+**In the Tokio client the server keeps the transaction and its locks until that next
+request, or until the client is closed.** Call `tx.rollback().await` when you abandon a
+transaction. `in_transaction()` stays true meanwhile, and `AsyncPool` discards such a session.
+
+If the ROLLBACK fails, the client is closed, so that the server rolls back. In the Tokio
+client the request that came next returns the error and is not sent.
+
+`set_auto_commit(false)` with `commit` and `rollback` still works. There, roll back on every
+error path before you turn auto-commit on again: otherwise the next statement commits the
+abandoned work too.
 
 ## Prepared statements
 
-In the sync client, prefer `client.statement(sql)`. It returns a `BorrowedStatement` with
-`execute(params)` and `query(params)`, which closes its server handle when it is dropped.
-`Transaction` has the same function. A borrowed statement blocks its connection, so for
-several prepared statements used in turn, and in the Tokio client, use `prepare`.
+Prefer `client.statement(sql)`. It returns a `BorrowedStatement` with `execute(params)` and
+`query(params)`. The server handle is closed when it is dropped, in the Tokio client before
+the next request. `Transaction` has the same function. A borrowed statement blocks its
+connection, so for several prepared statements used in turn, use `prepare`.
 
 | Call (sync and Tokio) | Binding | Notes |
 |:---|:---|:---|

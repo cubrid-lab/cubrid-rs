@@ -28,10 +28,10 @@
 //!         println!("{:?}", row);
 //!     }
 //!
-//!     // Transactions
-//!     client.set_auto_commit(false);
-//!     client.execute("INSERT INTO t (name) VALUES (?)", &[Value::from("tx_test")]).await?;
-//!     client.commit().await?;
+//!     // Transactions: rolled back when dropped without `commit`
+//!     let mut tx = client.transaction()?;
+//!     tx.execute("INSERT INTO t (name) VALUES (?)", &[Value::from("tx_test")]).await?;
+//!     tx.commit().await?;
 //!
 //!     client.close().await?;
 //!     Ok(())
@@ -42,8 +42,10 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+mod borrowed;
 mod conn;
 
+pub use borrowed::{BorrowedStatement, Transaction};
 pub use cubrid_client::Dsn;
 
 use cubrid_protocol::codec::PacketReader;
@@ -111,6 +113,10 @@ pub struct Client {
     auto_commit: bool,
     /// A statement was sent with auto-commit off and no COMMIT/ROLLBACK has completed since.
     in_transaction: bool,
+    /// A dropped transaction still has to be rolled back; see [`Client::settle`].
+    owes_rollback: bool,
+    /// Handles of dropped statements that still have to be closed; see [`Client::settle`].
+    owed_handles: Vec<i32>,
     /// Process-unique id; see [`next_session_id`].
     session: u64,
     proto_version: i32,
@@ -214,6 +220,8 @@ impl Client {
             conn: Some(conn),
             auto_commit: dsn.auto_commit,
             in_transaction: false,
+            owes_rollback: false,
+            owed_handles: Vec::new(),
             session: next_session_id(),
             proto_version: result.proto_version,
         })
@@ -245,6 +253,7 @@ impl Client {
             let _ = stmt.close(self).await;
             return result;
         }
+        self.settle().await?;
         let auto_commit = self.auto_commit;
         self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
@@ -307,6 +316,7 @@ impl Client {
             let _ = stmt.close(self).await;
             return result;
         }
+        self.settle().await?;
         let auto_commit = self.auto_commit;
         self.in_transaction |= !auto_commit;
         let proto_version = self.proto_version;
@@ -401,8 +411,10 @@ impl Client {
     /// Prepare a SQL statement for repeated execution.
     ///
     /// Returns a [`Statement`] that can be executed multiple times with
-    /// different parameters.
+    /// different parameters. It has to be closed; prefer [`Client::statement`], which
+    /// is closed after it is dropped, unless you use several prepared statements in turn.
     pub async fn prepare(&mut self, sql: &str) -> Result<Statement, Error> {
+        self.settle().await?;
         let auto_commit = self.auto_commit;
         let conn = self.conn_mut()?;
         let cas_info = conn.cas_info();
@@ -423,12 +435,18 @@ impl Client {
     }
 
     /// Commit the current transaction.
+    ///
+    /// Prefer [`Client::transaction`], which rolls back unless it is committed.
     pub async fn commit(&mut self) -> Result<(), Error> {
+        self.settle().await?;
         self.end_tran(TransactionType::Commit).await
     }
 
     /// Rollback the current transaction.
+    ///
+    /// Prefer [`Client::transaction`], which rolls back unless it is committed.
     pub async fn rollback(&mut self) -> Result<(), Error> {
+        self.settle().await?;
         self.end_tran(TransactionType::Rollback).await
     }
 
@@ -436,6 +454,7 @@ impl Client {
     ///
     /// Uses GetDbVersion (FC=15) as a lightweight health check.
     pub async fn ping(&mut self) -> Result<String, Error> {
+        self.settle().await?;
         let auto_commit = self.auto_commit;
         let conn = self.conn_mut()?;
         let cas_info = conn.cas_info();
@@ -465,6 +484,10 @@ impl Client {
     }
 
     /// Set auto-commit mode.
+    ///
+    /// Turning it on does not end an open transaction: the next statement commits the
+    /// earlier work too. Prefer [`Client::transaction`], which rolls back unless it is
+    /// committed.
     pub fn set_auto_commit(&mut self, auto_commit: bool) {
         self.auto_commit = auto_commit;
     }
@@ -478,7 +501,8 @@ impl Client {
     ///
     /// True once a statement was sent with auto-commit off, until a COMMIT or
     /// ROLLBACK completes. Conservative: it stays true if the outcome of such a
-    /// statement is unknown. Pools use it to decide whether a session is clean.
+    /// statement is unknown, and while the ROLLBACK of a dropped [`Transaction`] has not
+    /// been sent. Pools use it to decide whether a session is clean.
     pub fn in_transaction(&self) -> bool {
         self.in_transaction
     }
@@ -603,16 +627,18 @@ impl Client {
     }
 
     async fn close_query_handle(&mut self, handle: i32) {
+        // Best-effort: ignore errors during cleanup
+        let _ = self.release_handle(handle).await;
+    }
+
+    async fn release_handle(&mut self, handle: i32) -> Result<(), Error> {
         // A retired session must not carry cleanup either: the exchange could
         // consume the delayed reply of the interrupted request and make the
         // session look healthy again.
-        if let Ok(conn) = self.conn_mut() {
-            let cas_info = conn.cas_info();
-            let req = request::write_close_req_handle(handle, &cas_info);
-            if let Ok(resp) = conn.round_trip(&req).await {
-                let _ = parse_simple_response(&resp);
-            }
-        }
+        let conn = self.conn_mut()?;
+        let req = request::write_close_req_handle(handle, &conn.cas_info());
+        parse_simple_response(&conn.round_trip(&req).await?)?;
+        Ok(())
     }
 
     async fn fetch_remaining(
@@ -652,7 +678,8 @@ impl Client {
 /// A prepared SQL statement (async).
 ///
 /// Created via [`Client::prepare`]. Must be explicitly closed via [`Statement::close`]
-/// to release the server-side query handle.
+/// to release the server-side query handle: it does not hold the connection, so `drop`
+/// cannot do it. [`BorrowedStatement`] needs no `close`.
 ///
 /// A statement belongs to the client (CAS session) that prepared it: `execute`,
 /// `query_with` and `close` return an error for any other client instead of
@@ -694,6 +721,7 @@ impl Statement {
         }
         self.check_owner(client)?;
         request::check_bind_params(self.bind_count, params)?;
+        client.settle().await?;
         let auto_commit = client.auto_commit;
         client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
@@ -740,6 +768,7 @@ impl Statement {
         }
         self.check_owner(client)?;
         request::check_bind_params(self.bind_count, params)?;
+        client.settle().await?;
         let auto_commit = client.auto_commit;
         client.in_transaction |= !auto_commit;
         let proto_version = client.proto_version;
@@ -823,6 +852,7 @@ impl Statement {
         self.check_owner(client)?;
         self.closed = true;
         if self.query_handle > 0 {
+            client.settle().await?;
             client.close_query_handle(self.query_handle).await;
             self.query_handle = 0;
         }
@@ -1045,6 +1075,8 @@ mod tests {
             conn: Some(conn),
             auto_commit: true,
             in_transaction: false,
+            owes_rollback: false,
+            owed_handles: Vec::new(),
             session: 0,
             proto_version: 0,
         };
@@ -1091,6 +1123,8 @@ mod tests {
             conn: Some(conn),
             auto_commit: false,
             in_transaction: false,
+            owes_rollback: false,
+            owed_handles: Vec::new(),
             session: 0,
             proto_version: 0,
         };
@@ -1190,6 +1224,8 @@ mod tests {
             conn: None,
             auto_commit: true,
             in_transaction: false,
+            owes_rollback: false,
+            owed_handles: Vec::new(),
             session,
             proto_version: 0,
         }

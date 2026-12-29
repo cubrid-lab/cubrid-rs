@@ -467,6 +467,45 @@ async fn test_async_pool_does_not_leak_open_transaction() {
     pool.close().await;
 }
 
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_pool_discards_a_dropped_transaction() {
+    let dsn = get_dsn();
+    let table = unique_table("async_tx");
+    let mut observer = cubrid_client::Client::connect(&dsn).unwrap();
+    observer
+        .execute(&format!("CREATE TABLE {table} (id INT)"), &[])
+        .unwrap();
+
+    let pool = AsyncPool::new(PoolConfig::new(&dsn).max_size(1).min_idle(1))
+        .await
+        .unwrap();
+    {
+        let mut a = pool.get().await.unwrap();
+        let mut tx = a.transaction().unwrap();
+        tx.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
+            .await
+            .unwrap();
+    } // the transaction is dropped, then the lease
+    assert_eq!(
+        pool.status().await.total(),
+        0,
+        "the session owes a rollback"
+    );
+
+    let mut b = pool.get().await.unwrap();
+    assert!(b.auto_commit() && !b.in_transaction());
+    b.execute(&format!("INSERT INTO {table} VALUES (2)"), &[])
+        .await
+        .unwrap();
+    assert_eq!(count_rows(&mut observer, &table), 1, "only the row of B");
+    drop(b);
+    observer
+        .execute(&format!("DROP TABLE {table}"), &[])
+        .unwrap();
+    pool.close().await;
+}
+
 // ─── Idle connection check ───────────────────────────────────────────────────
 
 /// A local TCP relay in front of the broker, so a test can cut the connections

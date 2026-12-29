@@ -12,6 +12,8 @@ fn public_handles_can_move_between_threads() {
     send_sync::<cubrid_client::BorrowedStatement<'_>>();
     send_sync::<cubrid_tokio::Client>();
     send_sync::<cubrid_tokio::Statement>();
+    send_sync::<cubrid_tokio::Transaction<'_>>();
+    send_sync::<cubrid_tokio::BorrowedStatement<'_>>();
     send_sync::<cubrid_pool::SyncPool>();
     send_sync::<cubrid_pool::AsyncPool>();
     send::<cubrid_pool::SyncPooledConnection>();

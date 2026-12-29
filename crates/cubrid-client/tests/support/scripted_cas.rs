@@ -88,6 +88,7 @@ pub const PREPARE: u8 = 2;
 pub const EXECUTE: u8 = 3;
 pub const CLOSE_HANDLE: u8 = 6;
 pub const FETCH: u8 = 8;
+pub const GET_DB_VERSION: u8 = 15;
 pub const PREPARE_AND_EXECUTE: u8 = 41;
 
 pub struct Peer {
@@ -110,7 +111,8 @@ impl Peer {
     }
 }
 
-fn code(body: &[u8]) -> u8 {
+/// The function code of a request, or `ROLLED_BACK`.
+pub fn code(body: &[u8]) -> u8 {
     match body[0] {
         // The argument of END_TRAN follows the code and a length: 1 commits, 2 rolls back.
         END_TRAN if body[5] != 1 => ROLLED_BACK,
@@ -168,8 +170,9 @@ pub fn start(replies: &[&str]) -> Peer {
                 _ => {}
             }
             let length = (reply.len() - 4) as u32;
-            sock.write_all(&length.to_be_bytes()).unwrap();
-            sock.write_all(&reply).unwrap();
+            // One write: a second one would wait for the delayed ACK of the first.
+            sock.write_all(&[&length.to_be_bytes(), &reply[..]].concat())
+                .unwrap();
         }
         let _ = tx.send(bodies);
     });
