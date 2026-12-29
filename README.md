@@ -152,8 +152,9 @@ on again: otherwise the next statement commits the abandoned work too.
 
 In the sync client, prefer `client.statement(sql)`. It returns a `BorrowedStatement` with
 `execute(params)` and `query(params)`, which closes its server handle when it is dropped.
-`Transaction` has the same function. A borrowed statement blocks its connection, so for
-several prepared statements used in turn, and in the Tokio client, use `prepare`.
+If that fails, the client is closed. `Transaction` has the same function. A borrowed
+statement blocks its connection, so for several prepared statements used in turn, and in the
+Tokio client, use `prepare`.
 
 | Call (sync and Tokio) | Binding | Notes |
 |:---|:---|:---|

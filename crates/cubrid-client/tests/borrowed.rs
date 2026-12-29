@@ -261,6 +261,55 @@ fn a_borrowed_statement_closes_its_handle_once() {
 }
 
 #[test]
+fn a_failed_close_of_a_borrowed_statement_closes_the_client() {
+    // The server refuses the request, or its reply makes no sense. `drop` cannot report
+    // either, so the session must not be used again.
+    for reply in [REFUSED, "00fffffb00"] {
+        for explicit in [true, false] {
+            let peer = start(&[PREPARED, reply]);
+            let mut client = Client::connect(&peer.dsn).unwrap();
+            let statement = client.statement(SQL).unwrap();
+            if explicit {
+                statement.close().unwrap_err();
+            } else {
+                drop(statement);
+            }
+            assert_closed(&mut client);
+            assert_eq!(peer.requests(), [PREPARE, CLOSE_HANDLE]);
+        }
+    }
+}
+
+#[test]
+fn a_transaction_is_not_committed_after_a_failed_close() {
+    let peer = start(&[PREPARED, EXECUTED, REFUSED]);
+    let mut client = Client::connect(&peer.dsn).unwrap();
+    let mut tx = client.transaction().unwrap();
+    let mut statement = tx.statement(SQL).unwrap();
+    statement.execute(&[]).unwrap();
+    drop(statement);
+    assert!(matches!(tx.commit(), Err(Error::ConnectionClosed)));
+    assert_closed(&mut client);
+    // The server rolls back when the socket closes.
+    assert_eq!(peer.requests(), [PREPARE, EXECUTE, CLOSE_HANDLE]);
+}
+
+#[test]
+fn a_failed_close_of_a_statement_from_prepare_leaves_the_client_open() {
+    let peer = start(&[PREPARED, REFUSED, REFUSED]);
+    let mut client = Client::connect(&peer.dsn).unwrap();
+    let mut statement = client.prepare(SQL).unwrap();
+    statement.close(&mut client).unwrap();
+    assert!(!client.is_closed());
+    assert_refused(client.execute(SQL, &[]));
+    client.close().unwrap();
+    assert_eq!(
+        peer.requests(),
+        [PREPARE, CLOSE_HANDLE, PREPARE_AND_EXECUTE]
+    );
+}
+
+#[test]
 fn a_statement_in_a_transaction_closes_before_the_transaction_ends() {
     let peer = start(&[
         PREPARED,
