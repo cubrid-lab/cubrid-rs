@@ -18,9 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - `Client::transaction` returns a `Transaction` that is rolled back unless it is committed,
   and `Client::statement` a `BorrowedStatement` that closes its server handle when it is
   dropped. In the Tokio client `drop` cannot wait, so both are sent before the next request,
-  and the server keeps the transaction and its locks until then. If the ROLLBACK, or in the
-  sync client the close request, fails, the client is closed. The existing functions keep
-  their behavior (#98).
+  and the server keeps the transaction and its locks until then. If either fails,
+  the client is closed. The existing functions keep their behavior (#98).
 - `ping_idle_on_checkout` on both pools pings an idle connection before lending it
   and replaces a dead one (#97).
 - `SyncPool::get_timeout` and `AsyncPool::get_timeout` wait for a lease, in arrival

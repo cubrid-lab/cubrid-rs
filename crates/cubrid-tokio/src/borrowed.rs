@@ -82,21 +82,29 @@ impl Client {
     /// the close of each handle.
     ///
     /// Every public function that sends a request calls this before anything else. Without
-    /// it, a later statement would commit the abandoned work. If the ROLLBACK fails, the
-    /// session is retired and the caller must not send its request.
+    /// it, a later statement would commit the abandoned work. If the ROLLBACK or a close
+    /// fails, the session is retired and the caller must not send its request.
     pub(crate) async fn settle(&mut self) -> Result<(), Error> {
         if self.owes_rollback {
             self.rollback_or_retire().await?;
             self.owes_rollback = false;
         }
         while let Some(handle) = self.owed_handles.pop() {
-            let closed = self.release_handle(handle).await;
-            // A handle that the server refuses to close does no harm; a lost session does.
-            if self.is_closed() {
-                closed?;
-            }
+            self.release_or_retire(handle).await?;
         }
         Ok(())
+    }
+
+    /// Close a server handle, or drop the connection.
+    ///
+    /// If the close fails, the handle may still be open, and nobody can close it later.
+    /// Ending the session frees it.
+    async fn release_or_retire(&mut self, handle: i32) -> Result<(), Error> {
+        let result = self.release_handle(handle).await;
+        if result.is_err() {
+            self.conn = None;
+        }
+        result
     }
 
     /// Roll back, or drop the connection so that the server rolls back.
@@ -205,7 +213,8 @@ impl Drop for Transaction<'_> {
 /// [`Transaction::statement`].
 ///
 /// After it is dropped, its server handle is closed before the next request on the client.
-/// Call [`close`](Self::close) to do it now. Parameters are bound as for [`Statement`].
+/// If that fails, the request returns the error, is not sent, and the client is closed. Call
+/// [`close`](Self::close) to close the handle now. Parameters are bound as for [`Statement`].
 #[must_use = "the server handle is closed after the statement is dropped"]
 pub struct BorrowedStatement<'a> {
     client: &'a mut Client,
@@ -223,11 +232,11 @@ impl BorrowedStatement<'_> {
         self.statement.query_with(self.client, params).await
     }
 
-    /// Close the server handle now and report an error.
+    /// Close the server handle now and report an error. After an error the client is closed.
     pub async fn close(mut self) -> Result<(), Error> {
         self.client.settle().await?;
         match self.take_handle() {
-            Some(handle) => self.client.release_handle(handle).await,
+            Some(handle) => self.client.release_or_retire(handle).await,
             None => Ok(()),
         }
     }

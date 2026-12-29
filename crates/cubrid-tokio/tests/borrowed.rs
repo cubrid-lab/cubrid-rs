@@ -392,9 +392,9 @@ async fn a_borrowed_statement_closes_its_handle_once() {
         EVALUATED_ROW,
         DONE,
         PREPARED,
-        REFUSED,
+        DONE,
         PREPARED,
-        REFUSED,
+        DONE,
     ]);
     let mut client = Client::connect(&peer.dsn).await.unwrap();
     let mut statement = client.statement(SQL).await.unwrap();
@@ -402,11 +402,10 @@ async fn a_borrowed_statement_closes_its_handle_once() {
         assert_eq!(statement.query(&[]).await.unwrap().len(), 1);
     }
     statement.close().await.unwrap();
-    // Closed before the next PREPARE. An error of this owed close is ignored.
+    // Closed before the next PREPARE.
     drop(client.statement(SQL).await.unwrap());
     let statement = client.statement(SQL).await.unwrap();
-    // `close` reports the error.
-    assert_refused(statement.close().await);
+    statement.close().await.unwrap();
     client.close().await.unwrap();
     assert_eq!(
         peer.requests(),
@@ -458,14 +457,73 @@ async fn a_statement_in_a_transaction_closes_before_the_commit() {
     assert_eq!(peer.requests(), [PREPARE, EXECUTE, CLOSE_HANDLE, END_TRAN]);
 }
 
+/// The peer closes the socket instead of answering the close request, refuses it, or sends a
+/// reply that makes no sense. The handle may still be open, so the session ends.
+const FAILED_CLOSE: [Option<&str>; 3] = [None, Some(REFUSED), Some("00fffffb00")];
+
+fn is_connection_closed<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(Error::ConnectionClosed))
+}
+
 #[tokio::test]
-async fn a_request_is_not_sent_when_the_owed_close_loses_the_session() {
-    // The peer closes the socket instead of answering CLOSE_HANDLE.
-    let peer = start(&[PREPARED]);
+async fn a_request_is_not_sent_when_the_owed_close_fails() {
+    for reply in FAILED_CLOSE {
+        let mut replies = vec![PREPARED];
+        replies.extend(reply);
+        let peer = start(&replies);
+        let mut client = Client::connect(&peer.dsn).await.unwrap();
+        drop(client.statement(SQL).await.unwrap());
+        assert!(!client.is_closed());
+        // The caller sees why its request was not sent.
+        let result = client.execute(SQL, &[]).await;
+        assert!(
+            result.is_err() && !is_connection_closed(&result),
+            "{result:?}"
+        );
+        assert_closed(&mut client).await;
+        assert_eq!(peer.requests(), [PREPARE, CLOSE_HANDLE]);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_explicit_close_closes_the_client() {
+    for reply in FAILED_CLOSE {
+        let mut replies = vec![PREPARED];
+        replies.extend(reply);
+        let peer = start(&replies);
+        let mut client = Client::connect(&peer.dsn).await.unwrap();
+        let statement = client.statement(SQL).await.unwrap();
+        statement.close().await.unwrap_err();
+        assert_closed(&mut client).await;
+        assert_eq!(peer.requests(), [PREPARE, CLOSE_HANDLE]);
+    }
+}
+
+#[tokio::test]
+async fn a_transaction_is_not_committed_after_a_failed_close() {
+    let peer = start(&[PREPARED, EXECUTED, REFUSED]);
     let mut client = Client::connect(&peer.dsn).await.unwrap();
-    drop(client.statement(SQL).await.unwrap());
-    let result = client.execute(SQL, &[]).await;
-    assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+    let mut tx = client.transaction().unwrap();
+    let mut statement = tx.statement(SQL).await.unwrap();
+    statement.execute(&[]).await.unwrap();
+    drop(statement);
+    assert_refused(tx.commit().await);
     assert_closed(&mut client).await;
-    assert_eq!(peer.requests(), [PREPARE, CLOSE_HANDLE]);
+    // The server rolls back when the socket closes.
+    assert_eq!(peer.requests(), [PREPARE, EXECUTE, CLOSE_HANDLE]);
+}
+
+#[tokio::test]
+async fn a_failed_close_of_a_statement_from_prepare_leaves_the_client_open() {
+    let peer = start(&[PREPARED, REFUSED, REFUSED]);
+    let mut client = Client::connect(&peer.dsn).await.unwrap();
+    let mut statement = client.prepare(SQL).await.unwrap();
+    statement.close(&mut client).await.unwrap();
+    assert!(!client.is_closed());
+    assert_refused(client.execute(SQL, &[]).await);
+    client.close().await.unwrap();
+    assert_eq!(
+        peer.requests(),
+        [PREPARE, CLOSE_HANDLE, PREPARE_AND_EXECUTE]
+    );
 }
