@@ -27,6 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `SSL=ON`, verified on CUBRID 11.4. `Dsn` gains the `ssl` and `ssl_ca` fields (#75).
 
 ### Fixed
+- The sync client tried only the first address of a host name. If `localhost` resolved to
+  `::1` first and the broker listened on `127.0.0.1` only, the connection was refused. It now
+  tries each address in turn within the DSN `timeout`, as the Tokio client does (#126).
 - `query` of a `CALL` or `EVALUATE` statement returned no row. It now returns the one row
   with the value.
 - With auto-commit on, `execute` of a `CALL` left its work uncommitted until a later

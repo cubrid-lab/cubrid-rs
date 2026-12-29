@@ -4,7 +4,7 @@
 //! CAS_INFO (4 bytes) + body.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use cubrid_protocol::constants::SIZE_CAS_INFO;
@@ -47,6 +47,31 @@ fn remaining(deadline: Option<Instant>) -> std::io::Result<Option<Duration>> {
             _ => Err(timed_out()),
         },
     }
+}
+
+/// Connect to the first address that accepts, trying them in turn until `deadline`.
+///
+/// If none accepts, the error of the last attempt is returned.
+fn connect_any(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    deadline: Option<Instant>,
+) -> std::io::Result<TcpStream> {
+    let mut failure = std::io::Error::new(
+        std::io::ErrorKind::AddrNotAvailable,
+        "the host name has no address",
+    );
+    for addr in addrs {
+        // `remaining` is asked again for each address, so all share one budget.
+        let attempt = match remaining(deadline)? {
+            None => TcpStream::connect(addr),
+            Some(left) => TcpStream::connect_timeout(&addr, left),
+        };
+        match attempt {
+            Ok(stream) => return Ok(stream),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
 }
 
 /// A socket whose every call is limited to the time left until `deadline`, so a
@@ -132,6 +157,9 @@ impl Write for Transport {
 impl Connection {
     /// Connect to a specific host:port, finishing by `deadline`.
     ///
+    /// A host name can have several addresses. They are tried in turn. The lookup itself
+    /// cannot be interrupted.
+    ///
     /// The deadline stays in force for the exchanges that follow until
     /// [`Connection::end_handshake`], so connect and handshake share one budget.
     pub fn connect_to(
@@ -141,22 +169,7 @@ impl Connection {
         deadline: Option<Instant>,
     ) -> Result<Self, Error> {
         let addr = format!("{host}:{port}");
-        let stream = match remaining(deadline)? {
-            None => TcpStream::connect(&addr)?,
-            Some(left) => TcpStream::connect_timeout(
-                &addr.parse::<std::net::SocketAddr>().or_else(|_| {
-                    // Resolve hostname
-                    use std::net::ToSocketAddrs;
-                    addr.to_socket_addrs()?.next().ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::AddrNotAvailable,
-                            format!("cannot resolve: {addr}"),
-                        )
-                    })
-                })?,
-                left,
-            )?,
-        };
+        let stream = connect_any(addr.to_socket_addrs()?, deadline)?;
 
         // Disable Nagle's algorithm for low latency
         stream.set_nodelay(true)?;
@@ -338,6 +351,72 @@ mod tests {
         let mut conn_info = [0u8; SIZE_CAS_INFO];
         conn_info.copy_from_slice(&info);
         assert_eq!(conn_info, [0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    /// An address that refuses connections: the port belongs to the returned socket, which
+    /// does not listen, so the system does not hand it out while the socket lives.
+    fn refusing() -> (SocketAddr, TcpStream) {
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(peer.local_addr().unwrap()).unwrap();
+        (socket.local_addr().unwrap(), socket)
+    }
+
+    fn in_seconds(seconds: u64) -> Option<Instant> {
+        deadline_after(Duration::from_secs(seconds))
+    }
+
+    /// A name such as `localhost` can resolve to `::1` first although the broker listens on
+    /// `127.0.0.1` only.
+    #[test]
+    fn a_refused_address_is_followed_by_the_next_one() {
+        let (refused, _socket) = refusing();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listening = listener.local_addr().unwrap();
+        for deadline in [None, in_seconds(5)] {
+            let stream = connect_any([refused, listening], deadline).unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), listening);
+        }
+    }
+
+    #[test]
+    fn the_last_error_is_returned_when_no_address_accepts() {
+        let (first, _a) = refusing();
+        let (second, _b) = refusing();
+        for deadline in [None, in_seconds(5)] {
+            let mut tried = 0;
+            let addrs = [first, second].into_iter().inspect(|_| tried += 1);
+            let error = connect_any(addrs, deadline).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+            assert_eq!(tried, 2);
+        }
+    }
+
+    #[test]
+    fn all_addresses_share_one_deadline() {
+        let (refused, _socket) = refusing();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // The second address comes when the time is over. It would accept, and with a
+        // budget of its own it would be connected.
+        let mut tried = 0;
+        let addrs = [refused, listener.local_addr().unwrap()]
+            .into_iter()
+            .inspect(|_| {
+                tried += 1;
+                if tried == 2 {
+                    std::thread::sleep(Duration::from_millis(1100));
+                }
+            });
+        let error = connect_any(addrs, in_seconds(1)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(tried, 2);
+    }
+
+    #[test]
+    fn a_name_without_an_address_is_an_error() {
+        for deadline in [None, in_seconds(5)] {
+            let error = connect_any([], deadline).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
+        }
     }
 
     /// Serve `bytes` to the first client that connects, then close.

@@ -216,14 +216,16 @@ Query options (`?key=value&...`):
 Unknown options are errors. Booleans accept `true`, `1`, `yes`, `false`, `0` and `no`.
 Percent-encode `?`, `/`, `@` and `:` in credentials. `Debug` output redacts the password.
 
-`timeout` is a total deadline for connect plus handshake, and separately for each
+`timeout` is a total deadline for connect plus handshake (for all addresses of the
+host name together: one that never answers uses it up), and separately for each
 request/response exchange (execute, each fetch, commit, rollback, cleanup), so a
 query that fetches several batches may take longer overall. It expires as
 `Error::Io` with kind `TimedOut`, which is distinct from a server error. The
 session is then retired (`is_closed()` is true, so pools discard it) and nothing
 is replayed: after a timed-out write or commit the outcome is unknown. Raise it
 for statements that legitimately run long. In the sync client, DNS resolution is
-not covered.
+not covered. If the host name has several addresses, they are tried in turn within
+the same deadline, and the error of the last attempt is returned.
 
 ## TLS
 
