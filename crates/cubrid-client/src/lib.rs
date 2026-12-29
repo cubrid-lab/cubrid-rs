@@ -22,15 +22,15 @@
 //!     println!("{:?}", row);
 //! }
 //!
-//! // Transactions
-//! client.set_auto_commit(false);
-//! client.execute("INSERT INTO t (name) VALUES (?)", &[Value::from("tx_test")])?;
-//! client.commit()?;
+//! // Transactions: rolled back when dropped without `commit`
+//! let mut tx = client.transaction()?;
+//! tx.execute("INSERT INTO t (name) VALUES (?)", &[Value::from("tx_test")])?;
+//! tx.commit()?;
 //!
-//! // Prepared statements
-//! let mut stmt = client.prepare("SELECT id, name FROM t WHERE id > ?")?;
-//! let rows = stmt.query_with(&mut client, &[Value::Int(0)])?;
-//! stmt.close(&mut client)?;
+//! // Prepared statements: closed when dropped
+//! let mut stmt = client.statement("SELECT id, name FROM t WHERE id > ?")?;
+//! let rows = stmt.query(&[Value::Int(0)])?;
+//! stmt.close()?;
 //!
 //! client.close()?;
 //! # Ok::<(), cubrid_client::Error>(())
@@ -40,12 +40,14 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+mod borrowed;
 mod conn;
 mod dsn;
 #[cfg(feature = "tls")]
 #[doc(hidden)]
 pub mod tls;
 
+pub use borrowed::{BorrowedStatement, Transaction};
 pub use dsn::Dsn;
 
 use cubrid_protocol::codec::PacketReader;
@@ -383,7 +385,8 @@ impl Client {
     /// Prepare a SQL statement for repeated execution.
     ///
     /// Returns a [`Statement`] that can be executed multiple times with
-    /// different parameters.
+    /// different parameters. It has to be closed; prefer [`Client::statement`], which
+    /// closes itself, unless you use several prepared statements in turn.
     ///
     /// # Example
     ///
@@ -418,11 +421,15 @@ impl Client {
     }
 
     /// Commit the current transaction.
+    ///
+    /// Prefer [`Client::transaction`], which rolls back unless it is committed.
     pub fn commit(&mut self) -> Result<(), Error> {
         self.end_tran(TransactionType::Commit)
     }
 
     /// Rollback the current transaction.
+    ///
+    /// Prefer [`Client::transaction`], which rolls back unless it is committed.
     pub fn rollback(&mut self) -> Result<(), Error> {
         self.end_tran(TransactionType::Rollback)
     }
@@ -461,6 +468,10 @@ impl Client {
     }
 
     /// Set auto-commit mode.
+    ///
+    /// Turning it on does not end an open transaction: the next statement commits the
+    /// earlier work too. Prefer [`Client::transaction`], which rolls back unless it is
+    /// committed.
     pub fn set_auto_commit(&mut self, auto_commit: bool) {
         self.auto_commit = auto_commit;
     }
@@ -602,17 +613,17 @@ impl Client {
     }
 
     fn close_query_handle(&mut self, handle: i32) {
+        // Best-effort: ignore errors during cleanup
+        let _ = self.release_handle(handle);
+    }
+
+    fn release_handle(&mut self, handle: i32) -> Result<(), Error> {
         // Never on a retired session: see `conn_mut`.
-        if let Ok(conn) = self.conn_mut() {
-            let cas_info = conn.cas_info();
-            let req = request::write_close_req_handle(handle, &cas_info);
-            // Best-effort: ignore errors during cleanup
-            if conn.send_framed(&req).is_ok() {
-                if let Ok(resp) = conn.recv_framed() {
-                    let _ = parse_simple_response(&resp);
-                }
-            }
-        }
+        let conn = self.conn_mut()?;
+        let req = request::write_close_req_handle(handle, &conn.cas_info());
+        conn.send_framed(&req)?;
+        parse_simple_response(&conn.recv_framed()?)?;
+        Ok(())
     }
 
     fn fetch_remaining(
@@ -659,7 +670,8 @@ impl Drop for Client {
 /// A prepared SQL statement.
 ///
 /// Created via [`Client::prepare`]. Must be explicitly closed via [`Statement::close`]
-/// to release the server-side query handle.
+/// to release the server-side query handle: it does not hold the connection, so `drop`
+/// cannot do it. [`BorrowedStatement`] closes itself.
 ///
 /// A statement belongs to the client (CAS session) that prepared it: `execute`,
 /// `query_with` and `close` return an error for any other client instead of

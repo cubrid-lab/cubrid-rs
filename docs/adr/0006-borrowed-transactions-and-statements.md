@@ -56,7 +56,7 @@ impl BorrowedStatement<'_> {
 
 ### Drop in the sync client
 
-`drop` sends the ROLLBACK or the close request and waits for the reply, bounded by the DSN `timeout` like any other request. With `timeout=0` there is no bound, so `drop` can wait forever for a server that does not answer. It ignores an error: a failed exchange retires the session, and the server rolls back when the connection closes.
+`drop` sends the ROLLBACK or the close request and waits for the reply, bounded by the DSN `timeout` like any other request. With `timeout=0` there is no bound, so `drop` can wait forever for a server that does not answer. It ignores an error, but any failed ROLLBACK or close request, also one that the server refuses, retires the session. The server then rolls back and frees the handles when the connection closes.
 
 ### Drop in the Tokio client
 
@@ -107,4 +107,4 @@ impl BorrowedStatement<'_> {
 - Sync client: [`crates/cubrid-client/src/lib.rs`](../../crates/cubrid-client/src/lib.rs). Tokio client: [`crates/cubrid-tokio/src/lib.rs`](../../crates/cubrid-tokio/src/lib.rs)
 - Lease cleanup: [`crates/cubrid-pool/src/lib.rs`](../../crates/cubrid-pool/src/lib.rs)
 
-**None of these types exists yet.** The implementation is tracked in [#98](https://github.com/cubrid-lab/cubrid-rs/issues/98).
+**The sync types exist, the Tokio types do not yet.** A box above is checked when it holds for both clients. The implementation is tracked in [#98](https://github.com/cubrid-lab/cubrid-rs/issues/98).

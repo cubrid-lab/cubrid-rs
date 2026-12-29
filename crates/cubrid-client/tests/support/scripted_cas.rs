@@ -40,6 +40,10 @@ pub const DONE_IN_TRANSACTION: &str = "01fffffb00000000";
 pub const DONE: &str = "00fffffb00000000";
 /// COMMIT refused: `[negative reply code] [error code] [message]`.
 pub const COMMIT_REFUSED: &str = "00fffffbfffffffeffffffbc6e6f00";
+/// The same for any other request, which the server refuses in the same form.
+pub const REFUSED: &str = COMMIT_REFUSED;
+/// Not a reply: the peer keeps the socket open and never answers this request.
+pub const NO_REPLY: &str = "";
 /// PREPARE_AND_EXECUTE of `SELECT SEQUENCE{SEQUENCE{1}}`. The row holds a collection inside
 /// a collection, which the decoder refuses.
 pub const NESTED: &str =
@@ -88,16 +92,29 @@ pub const PREPARE_AND_EXECUTE: u8 = 41;
 
 pub struct Peer {
     pub dsn: String,
-    requests: mpsc::Receiver<Vec<u8>>,
+    requests: mpsc::Receiver<Vec<Vec<u8>>>,
 }
 
 impl Peer {
     /// The function codes received, once the client has closed the socket. CON_CLOSE is
     /// left out.
     pub fn requests(self) -> Vec<u8> {
+        self.bodies().iter().map(|body| code(body)).collect()
+    }
+
+    /// The same requests, each from its function code on.
+    pub fn bodies(self) -> Vec<Vec<u8>> {
         self.requests
             .recv_timeout(Duration::from_secs(5))
             .expect("the client closes the socket, and only the handle that is open")
+    }
+}
+
+fn code(body: &[u8]) -> u8 {
+    match body[0] {
+        // The argument of END_TRAN follows the code and a length: 1 commits, 2 rolls back.
+        END_TRAN if body[5] != 1 => ROLLED_BACK,
+        code => code,
     }
 }
 
@@ -128,7 +145,7 @@ pub fn start(replies: &[&str]) -> Peer {
         opened.extend_from_slice(&[0, 0, 0, 1]); // session id
         sock.write_all(&opened).unwrap();
 
-        let mut codes = Vec::new();
+        let mut bodies = Vec::new();
         let mut replies = replies.into_iter();
         let mut head = [0; 8];
         let mut open_handle = Vec::new();
@@ -138,12 +155,11 @@ pub fn start(replies: &[&str]) -> Peer {
             if sock.read_exact(&mut body).is_err() || body[0] == 31 {
                 break; // 31 is CON_CLOSE
             }
-            // The argument of END_TRAN follows the code and a length: 1 commits, 2 rolls back.
-            codes.push(match body[0] {
-                END_TRAN if body[5] != 1 => ROLLED_BACK,
-                code => code,
-            });
+            bodies.push(body.clone());
             let Some(reply) = replies.next() else { break };
+            if reply.is_empty() {
+                continue; // NO_REPLY
+            }
             match body[0] {
                 // The handle follows CAS_INFO in the reply that opens it.
                 PREPARE | PREPARE_AND_EXECUTE => open_handle = reply[4..8].to_vec(),
@@ -155,7 +171,7 @@ pub fn start(replies: &[&str]) -> Peer {
             sock.write_all(&length.to_be_bytes()).unwrap();
             sock.write_all(&reply).unwrap();
         }
-        let _ = tx.send(codes);
+        let _ = tx.send(bodies);
     });
     Peer { dsn, requests }
 }

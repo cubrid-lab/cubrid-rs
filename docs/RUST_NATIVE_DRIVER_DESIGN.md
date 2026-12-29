@@ -39,6 +39,8 @@ Tokio client.
 |:---|:---|:---|
 | `Client` (both) | one CAS session and its socket; every operation takes `&mut self` | `Send + Sync` |
 | `Statement` (both) | a server handle and the id of the session that prepared it; refuses any other client | `Send + Sync` |
+| `Transaction` (sync) | the only access to its client until it ends; `drop` rolls back | `Send + Sync` |
+| `BorrowedStatement` (sync) | a server handle and the only access to its client; `drop` closes the handle | `Send + Sync` |
 | `QueryResult` | owned rows; borrows no buffer | |
 | pools | idle sessions and the capacity count | `Send + Sync` |
 | pooled lease | exclusive use of one session until dropped | `Send` |
@@ -52,6 +54,8 @@ Tokio client.
 | timeout, dropped Tokio future mid-request, I/O or framing error | retired: `is_closed()`, then `ConnectionClosed`; nothing replayed |
 | COMMIT or ROLLBACK whose reply is lost | retired; **outcome unknown** to the caller |
 | auto-commit off and a statement sent | `in_transaction()` until COMMIT or ROLLBACK completes |
+| sync `Transaction` dropped, or its COMMIT refused | rolled back and usable; retired if the ROLLBACK fails |
+| sync `BorrowedStatement` closed or dropped | usable; retired if the server refuses the close request or its reply cannot be read |
 
 ### Pool return
 
@@ -80,7 +84,7 @@ connect plus handshake, and each request/response exchange.
 | `SyncPool` could lend after close | #95 (fixed) | medium |
 | No pool acquisition timeout or fair waiting | #96 (fixed) | medium |
 | Idle sessions are not validated | #97 (fixed, opt-in) | medium |
-| No transaction guard; statement drop leaves the server handle | #98 ([design](adr/0006-borrowed-transactions-and-statements.md)) | medium |
+| No transaction guard; statement drop leaves the server handle | #98 (fixed in the sync client; [design](adr/0006-borrowed-transactions-and-statements.md)) | medium |
 | LOB, collection and OID values are undecoded | #99 (fixed) | low |
 | No JDBC semantic comparison | #100 (fixed, run by hand) | low |
 

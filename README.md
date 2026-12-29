@@ -118,18 +118,55 @@ A server or network can drop an idle session. Build the pool with
 `.ping_idle_on_checkout()` to ping an idle connection before lending it and to
 replace a dead one, at the cost of one round trip per checkout.
 
+## Transactions
+
+The sync client has a `Transaction` type. It borrows the client, so nothing else can use the
+connection meanwhile, and it is rolled back unless it is committed. This is the recommended
+way to run a transaction:
+
+```rust,no_run
+use cubrid_client::{Client, Error};
+
+fn transfer(client: &mut Client) -> Result<(), Error> {
+    let mut tx = client.transaction()?;
+    tx.execute("UPDATE account SET amount = amount - 10 WHERE id = 1", &[])?;
+    // If this fails, `?` returns and the first UPDATE is rolled back.
+    tx.execute("UPDATE account SET amount = amount + 10 WHERE id = 2", &[])?;
+    tx.commit()
+}
+```
+
+- Auto-commit is off inside the transaction. Afterwards the mode from before is restored.
+- `transaction()` returns an error while the session may hold an open transaction.
+- `drop` sends the ROLLBACK and waits for the reply, at most the DSN `timeout`. With
+  `timeout=0` it can wait forever. If the ROLLBACK fails, the client is closed, and the
+  server rolls back.
+- If the server refuses the COMMIT, the work is rolled back. If the reply is lost, the
+  client is closed and the outcome is unknown. Nothing is sent twice.
+
+`set_auto_commit(false)` with `commit` and `rollback` still works in both clients, and the
+Tokio client has only these. There, roll back on every error path before you turn auto-commit
+on again: otherwise the next statement commits the abandoned work too.
+
 ## Prepared statements
+
+In the sync client, prefer `client.statement(sql)`. It returns a `BorrowedStatement` with
+`execute(params)` and `query(params)`, which closes its server handle when it is dropped.
+If that fails, the client is closed. `Transaction` has the same function. A borrowed
+statement blocks its connection, so for several prepared statements used in turn, and in the
+Tokio client, use `prepare`.
 
 | Call (sync and Tokio) | Binding | Notes |
 |:---|:---|:---|
 | `client.query/execute(sql, &[])` | none | one PrepareAndExecute request |
 | `client.query/execute(sql, params)` | server-side | prepare, execute, close |
-| `client.prepare(sql)` | — | returns a `Statement` |
+| `client.prepare(sql)` | — | returns a `Statement`, which has to be closed |
 | `stmt.query_with/execute(&mut client, params)` | server-side | reusable |
 | `stmt.close(&mut client)` | — | releases the server handle; repeating it is a no-op |
 
 A `Statement` belongs to the client that prepared it; any other client is refused
-before anything is sent. `Drop` does not close the server handle. If the session
+before anything is sent. `Drop` does not close the server handle of a `Statement`, and
+after about 2,000 open handles `prepare` fails. If the session
 is retired (timeout, cancellation, framing error) its statements return
 `ConnectionClosed`; prepare again on a new client. The parameter count must match,
 and empty byte strings are rejected because the server reads them as NULL.

@@ -8,6 +8,8 @@ fn send_sync<T: Send + Sync>() {}
 fn public_handles_can_move_between_threads() {
     send_sync::<cubrid_client::Client>();
     send_sync::<cubrid_client::Statement>();
+    send_sync::<cubrid_client::Transaction<'_>>();
+    send_sync::<cubrid_client::BorrowedStatement<'_>>();
     send_sync::<cubrid_tokio::Client>();
     send_sync::<cubrid_tokio::Statement>();
     send_sync::<cubrid_pool::SyncPool>();

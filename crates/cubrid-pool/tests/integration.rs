@@ -378,6 +378,37 @@ fn test_sync_pool_does_not_leak_open_transaction() {
     pool.close();
 }
 
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_sync_pool_takes_back_a_dropped_transaction() {
+    let dsn = get_dsn();
+    let table = unique_table("sync_tx");
+    let mut observer = cubrid_client::Client::connect(&dsn).unwrap();
+    observer
+        .execute(&format!("CREATE TABLE {table} (id INT)"), &[])
+        .unwrap();
+
+    let pool = SyncPool::new(PoolConfig::new(&dsn).max_size(1).min_idle(1)).unwrap();
+    {
+        let mut a = pool.get().unwrap();
+        let mut tx = a.transaction().unwrap();
+        tx.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
+            .unwrap();
+    } // the transaction is dropped, then the lease
+    assert_eq!(pool.status().idle_count, 1, "the session was rolled back");
+
+    let mut b = pool.get().unwrap();
+    assert!(b.auto_commit() && !b.in_transaction());
+    b.execute(&format!("INSERT INTO {table} VALUES (2)"), &[])
+        .unwrap();
+    assert_eq!(count_rows(&mut observer, &table), 1, "only the row of B");
+    drop(b);
+    observer
+        .execute(&format!("DROP TABLE {table}"), &[])
+        .unwrap();
+    pool.close();
+}
+
 #[tokio::test]
 #[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
 async fn test_async_pool_does_not_leak_open_transaction() {
