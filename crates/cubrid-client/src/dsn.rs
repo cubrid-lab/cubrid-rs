@@ -151,10 +151,11 @@ impl Dsn {
             match host_port.find(']') {
                 Some(end) => {
                     result.host = host_port[1..end].to_string();
-                    if end + 1 < host_port.len() && host_port.as_bytes()[end + 1] == b':' {
-                        result.port = host_port[end + 2..]
-                            .parse()
-                            .map_err(|e| format!("invalid port: {e}"))?;
+                    let suffix = &host_port[end + 1..];
+                    if let Some(port) = suffix.strip_prefix(':') {
+                        result.port = port.parse().map_err(|e| format!("invalid port: {e}"))?;
+                    } else if !suffix.is_empty() {
+                        return Err("invalid characters after IPv6 address in DSN".to_string());
                     }
                 }
                 None => return Err("invalid IPv6 address in DSN".to_string()),
@@ -524,5 +525,27 @@ mod tests {
     fn test_parse_ipv6_invalid_port() {
         let err = Dsn::parse("cubrid://dba:@[::1]:notaport/testdb").unwrap_err();
         assert!(err.contains("invalid port"));
+    }
+
+    #[test]
+    fn test_parse_ipv6_unspecified_address_with_explicit_and_default_ports() {
+        let explicit = Dsn::parse("cubrid://dba:@[::]:33001/testdb").unwrap();
+        assert_eq!(explicit.host, "::");
+        assert_eq!(explicit.port, 33001);
+
+        let default = Dsn::parse("cubrid://dba:@[::]/testdb").unwrap();
+        assert_eq!(default.host, "::");
+        assert_eq!(default.port, 33000);
+    }
+
+    #[test]
+    fn test_parse_ipv6_rejects_non_port_suffix_after_bracket() {
+        for dsn in [
+            "cubrid://dba:@[::1]suffix/testdb",
+            "cubrid://dba:@[::]suffix/testdb",
+            "cubrid://dba:@[::1]suffix:33000/testdb",
+        ] {
+            assert!(Dsn::parse(dsn).is_err(), "accepted malformed DSN: {dsn}");
+        }
     }
 }
