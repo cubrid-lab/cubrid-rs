@@ -9,7 +9,7 @@ flowchart TD
     B --> C[cubrid-protocol/\nWire protocol (CAS) - no I/O]
     C --> C1[src/lib.rs\nConstants, codec, packet framing, error types]
     B --> D[cubrid-client/\nSync client - std::net::TcpStream]
-    D --> D1[src/lib.rs\nClient, Statement, Dsn]
+    D --> D1[src/lib.rs\nClient, Transaction, BorrowedStatement, Statement, Dsn]
     B --> E[cubrid-tokio/\nAsync client - tokio::net::TcpStream]
     E --> E1[src/lib.rs\nClient, Statement]
     B --> F[cubrid-pool/\nConnection pooling]

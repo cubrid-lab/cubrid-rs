@@ -5,7 +5,7 @@
 //!
 //! Run with: `cargo test -p cubrid-client --test integration -- --ignored`
 
-use cubrid_client::Client;
+use cubrid_client::{Client, Error};
 use cubrid_protocol::constants::DataType;
 use cubrid_protocol::value::{Collection, CollectionKind, LobKind, Value};
 
@@ -1958,4 +1958,70 @@ fn test_a_row_that_cannot_be_decoded_does_not_keep_the_table_locked() {
     let inserted = other.query(&inserted, &[]).unwrap();
     assert!(inserted.is_empty());
     other.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
+}
+
+// ─── Transactions and statements that borrow the client ─────────────────────
+
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_an_abandoned_transaction_leaves_no_rows() {
+    let table = test_table("borrowed_tx");
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    let mut other = Client::connect(&test_dsn()).unwrap();
+    client.set_auto_commit(true);
+    other.set_auto_commit(true);
+    for sql in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id INT PRIMARY KEY)"),
+    ] {
+        client.execute(&sql, &[]).unwrap();
+    }
+    let insert = format!("INSERT INTO {table} VALUES (?)");
+
+    let mut tx = client.transaction().unwrap();
+    tx.execute(&insert, &[Value::Int(1)]).unwrap();
+    let mut statement = tx.statement(&insert).unwrap();
+    statement.execute(&[Value::Int(2)]).unwrap();
+    statement.close().unwrap();
+    assert_eq!(marker_ids(&mut other, &table), [], "not committed yet");
+    tx.commit().unwrap();
+    assert_eq!(marker_ids(&mut other, &table), [1, 2]);
+
+    // Leaves with an error (the primary key 1 exists) and without a commit.
+    let abandon = |client: &mut Client| -> Result<(), Error> {
+        let mut tx = client.transaction()?;
+        tx.execute(&insert, &[Value::Int(3)])?;
+        tx.execute(&insert, &[Value::Int(1)])?;
+        tx.commit()
+    };
+    abandon(&mut client).unwrap_err();
+    // With auto-commit on again, this commit must not include row 3.
+    client.execute(&insert, &[Value::Int(4)]).unwrap();
+    assert_eq!(marker_ids(&mut other, &table), [1, 2, 4]);
+
+    let mut tx = client.transaction().unwrap();
+    tx.execute(&insert, &[Value::Int(5)]).unwrap();
+    tx.rollback().unwrap();
+    assert_eq!(marker_ids(&mut other, &table), [1, 2, 4]);
+    client.execute(&format!("DROP TABLE {table}"), &[]).unwrap();
+}
+
+/// The server allows a session about 2,000 open handles, see
+/// docs/adr/0006-borrowed-transactions-and-statements.md.
+#[test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+fn test_dropped_statements_do_not_use_up_the_session() {
+    let mut client = Client::connect(&test_dsn()).unwrap();
+    for i in 0..1500 {
+        let mut statement = client.statement("SELECT 1").unwrap();
+        if i % 2 == 0 {
+            assert_eq!(statement.query(&[]).unwrap().len(), 1);
+        }
+    }
+    let mut tx = client.transaction().unwrap();
+    for _ in 0..1500 {
+        drop(tx.statement("SELECT 1").unwrap());
+    }
+    tx.commit().unwrap();
+    client.ping().unwrap();
 }

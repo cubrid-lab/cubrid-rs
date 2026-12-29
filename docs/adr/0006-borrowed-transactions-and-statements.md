@@ -107,4 +107,4 @@ impl BorrowedStatement<'_> {
 - Sync client: [`crates/cubrid-client/src/lib.rs`](../../crates/cubrid-client/src/lib.rs). Tokio client: [`crates/cubrid-tokio/src/lib.rs`](../../crates/cubrid-tokio/src/lib.rs)
 - Lease cleanup: [`crates/cubrid-pool/src/lib.rs`](../../crates/cubrid-pool/src/lib.rs)
 
-**None of these types exists yet.** The implementation is tracked in [#98](https://github.com/cubrid-lab/cubrid-rs/issues/98).
+**The sync types exist, the Tokio types do not yet.** A box above is checked when it holds for both clients. The implementation is tracked in [#98](https://github.com/cubrid-lab/cubrid-rs/issues/98).
