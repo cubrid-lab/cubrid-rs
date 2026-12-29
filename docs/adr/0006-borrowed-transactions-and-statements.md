@@ -63,7 +63,7 @@ impl BorrowedStatement<'_> {
 `drop` cannot await, so it only records in the `Client` what is owed: a rollback, or the number of a handle to close.
 
 - The next request on that client sends the owed ROLLBACK first. If that fails, the request returns the error and is **not** sent. Without this step a later statement would commit the abandoned work, as in the table above.
-- Owed handles are closed next. Every new handle needs a request, and that request settles the earlier ones first, so the list stays short.
+- Owed handles are closed next. If a close request fails, also because the server refuses it, the session is retired as in the sync client, and the caller's request returns the error and is not sent. Every new handle needs a request, and that request settles the earlier ones first, so the list stays short.
 - `in_transaction()` stays true while a rollback is owed. `AsyncPool` therefore keeps its present rule and discards such a session.
 - Until the next request, or until the client is dropped, the server keeps the transaction and its locks. The documentation must say so and recommend an explicit `rollback().await`.
 - A `commit` or `rollback` future that is dropped half-way retires the session, like any other request.
@@ -107,4 +107,4 @@ impl BorrowedStatement<'_> {
 - Sync client: [`crates/cubrid-client/src/lib.rs`](../../crates/cubrid-client/src/lib.rs). Tokio client: [`crates/cubrid-tokio/src/lib.rs`](../../crates/cubrid-tokio/src/lib.rs)
 - Lease cleanup: [`crates/cubrid-pool/src/lib.rs`](../../crates/cubrid-pool/src/lib.rs)
 
-The types are implemented ([#98](https://github.com/cubrid-lab/cubrid-rs/issues/98)). The tests are in `tests/borrowed.rs` of the three crates and, for the compile-fail cases, in the rustdoc of `src/borrowed.rs` of both clients. The live box stays open until the live tests have passed on all four versions.
+The types are implemented ([#98](https://github.com/cubrid-lab/cubrid-rs/issues/98)). The tests are in `tests/borrowed.rs` of the three crates and, for the compile-fail cases, in the rustdoc of `src/borrowed.rs` of both clients. The live box stays open, and #98 with it, until the live tests have passed on all four versions. The CI of a pull request runs them on 11.4 only, `release-preflight.yml` also on 11.2 and 11.0.
