@@ -152,9 +152,7 @@ impl Dsn {
                 Some(end) => {
                     result.host = host_port[1..end].to_string();
                     if end + 1 < host_port.len() && host_port.as_bytes()[end + 1] == b':' {
-                        result.port = host_port[end + 2..]
-                            .parse()
-                            .map_err(|e| format!("invalid port: {e}"))?;
+                        result.port = parse_port(&host_port[end + 2..])?;
                     }
                 }
                 None => return Err("invalid IPv6 address in DSN".to_string()),
@@ -166,9 +164,7 @@ impl Dsn {
                     if !host.is_empty() {
                         result.host = host.to_string();
                     }
-                    result.port = host_port[pos + 1..]
-                        .parse()
-                        .map_err(|e| format!("invalid port: {e}"))?;
+                    result.port = parse_port(&host_port[pos + 1..])?;
                 }
                 None => {
                     if !host_port.is_empty() {
@@ -211,6 +207,17 @@ impl Dsn {
             return Err("ssl_ca requires ssl=true".to_string());
         }
         Ok(result)
+    }
+}
+
+/// Read an explicit broker port. Port 0 is not a port a client can dial
+/// (it asks an operating system to pick one when binding), so a DSN naming
+/// it is a configuration error rather than a connection to try later.
+fn parse_port(text: &str) -> Result<u16, String> {
+    match text.parse::<u16>() {
+        Ok(0) => Err("invalid port: port must be between 1 and 65535".to_string()),
+        Ok(port) => Ok(port),
+        Err(e) => Err(format!("invalid port: {e}")),
     }
 }
 
@@ -518,6 +525,30 @@ mod tests {
     fn test_parse_ipv6_invalid_no_closing_bracket() {
         let err = Dsn::parse("cubrid://dba:@[::1/testdb").unwrap_err();
         assert!(err.contains("invalid IPv6"));
+    }
+
+    // The smallest and largest real ports parse; 0 and an overflowing value
+    // are rejected while parsing, for plain and bracketed hosts alike, so a
+    // bad DSN fails before anything tries to dial it.
+    #[test]
+    fn explicit_port_must_be_between_1_and_65535() {
+        for host in ["localhost", "[::1]"] {
+            for (port, expected) in [
+                ("1", Some(1)),
+                ("65535", Some(65535)),
+                ("0", None),
+                ("65536", None),
+            ] {
+                let dsn = format!("cubrid://dba:@{host}:{port}/testdb");
+                match expected {
+                    Some(port) => assert_eq!(Dsn::parse(&dsn).unwrap().port, port, "{dsn}"),
+                    None => {
+                        let err = Dsn::parse(&dsn).unwrap_err();
+                        assert!(err.contains("invalid port"), "{dsn}: {err}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
