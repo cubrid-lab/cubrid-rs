@@ -171,8 +171,9 @@ impl Drop for Transaction<'_> {
 /// [`Transaction::statement`].
 ///
 /// Dropping it closes the server handle. `drop` waits for the reply, bounded by the DSN
-/// `timeout` like any other request, and ignores an error; with `timeout=0` it can wait
-/// forever. Parameters are bound as for [`Statement`].
+/// `timeout` like any other request; with `timeout=0` it can wait forever. It ignores an
+/// error, but then closes the connection, and the server rolls back an open transaction.
+/// Parameters are bound as for [`Statement`].
 #[must_use = "the server handle is closed when the statement is dropped"]
 pub struct BorrowedStatement<'a> {
     client: &'a mut Client,
@@ -191,6 +192,8 @@ impl BorrowedStatement<'_> {
     }
 
     /// Close the server handle and report an error, which `drop` would ignore.
+    ///
+    /// After an error the client is closed.
     pub fn close(mut self) -> Result<(), Error> {
         self.release()
     }
@@ -199,7 +202,13 @@ impl BorrowedStatement<'_> {
         if std::mem::replace(&mut self.statement.closed, true) || self.statement.query_handle <= 0 {
             return Ok(());
         }
-        self.client.release_handle(self.statement.query_handle)
+        let result = self.client.release_handle(self.statement.query_handle);
+        if result.is_err() {
+            // The handle may still be open, and nobody can close it later. Ending the
+            // session frees it.
+            self.client.conn = None;
+        }
+        result
     }
 }
 

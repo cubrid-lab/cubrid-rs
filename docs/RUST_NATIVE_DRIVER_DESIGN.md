@@ -56,6 +56,7 @@ Tokio client.
 | auto-commit off and a statement sent | `in_transaction()` until COMMIT or ROLLBACK completes |
 | sync `Transaction` dropped, or a COMMIT of either client refused | rolled back and usable; retired if the ROLLBACK fails |
 | Tokio `Transaction` dropped | `in_transaction()`, and the server keeps its locks; the next request first sends the ROLLBACK, and is not sent if that fails |
+| sync `BorrowedStatement` closed or dropped | usable; retired if the server refuses the close request or its reply cannot be read |
 
 ### Pool return
 
