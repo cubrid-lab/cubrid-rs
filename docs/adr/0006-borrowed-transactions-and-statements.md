@@ -21,7 +21,7 @@ The pools already protect the next borrower: they roll back or discard a session
 
 ## Decision
 
-Add two types to each client. Both hold `&mut Client` for as long as they live, so the compiler refuses any other use of the connection meanwhile. The names are provisional.
+Add two types to each client. Both hold `&mut Client` for as long as they live, so the compiler refuses any other use of the connection meanwhile.
 
 ```rust
 // cubrid-client. In cubrid-tokio every method except `transaction` is async.
