@@ -544,6 +544,8 @@ mod tests {
             "cubrid://dba:@[::1]suffix/testdb",
             "cubrid://dba:@[::]suffix/testdb",
             "cubrid://dba:@[::1]suffix:33000/testdb",
+            "cubrid://dba:@[::1]:notaport/testdb",
+            "cubrid://dba:@[::1]:33000suffix/testdb",
         ] {
             assert!(Dsn::parse(dsn).is_err(), "accepted malformed DSN: {dsn}");
         }
