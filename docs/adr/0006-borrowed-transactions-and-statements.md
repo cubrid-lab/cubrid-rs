@@ -63,7 +63,7 @@ impl BorrowedStatement<'_> {
 `drop` cannot await, so it only records in the `Client` what is owed: a rollback, or the number of a handle to close.
 
 - The next request on that client sends the owed ROLLBACK first. If that fails, the request returns the error and is **not** sent. Without this step a later statement would commit the abandoned work, as in the table above.
-- Owed handles are closed next. Every new handle needs a request, and that request settles the earlier ones first, so the list stays short.
+- Owed handles are closed next. If a close request fails, also because the server refuses it, the session is retired as in the sync client, and the caller's request returns the error and is not sent. Every new handle needs a request, and that request settles the earlier ones first, so the list stays short.
 - `in_transaction()` stays true while a rollback is owed. `AsyncPool` therefore keeps its present rule and discards such a session.
 - Until the next request, or until the client is dropped, the server keeps the transaction and its locks. The documentation must say so and recommend an explicit `rollback().await`.
 - A `commit` or `rollback` future that is dropped half-way retires the session, like any other request.
@@ -93,13 +93,13 @@ impl BorrowedStatement<'_> {
 ## Verification / acceptance criteria
 
 - [x] Maintainer accepts this ADR in a reviewed pull request before implementation starts. — *yeongseon, 2026-12-29, [#122](https://github.com/cubrid-lab/cubrid-rs/pull/122)*
-- [ ] Compile-fail tests: the client cannot be used while a transaction or a borrowed statement lives, and neither can be used after `commit`, `rollback` or `close`.
-- [ ] `Send` and `Sync` of the new types are pinned in `cubrid-pool/tests/auto_traits.rs`.
-- [ ] Offline, both clients: drop after an error, a refused COMMIT, a lost COMMIT reply, a failed owed ROLLBACK, and a dropped `commit` future. The request list shows that nothing is replayed.
-- [ ] Offline, Tokio: every public request function settles the owed ROLLBACK first.
+- [x] Compile-fail tests: the client cannot be used while a transaction or a borrowed statement lives, and neither can be used after `commit`, `rollback` or `close`.
+- [x] `Send` and `Sync` of the new types are pinned in `cubrid-pool/tests/auto_traits.rs`.
+- [x] Offline, both clients: drop after an error, a refused COMMIT, a lost COMMIT reply, a failed owed ROLLBACK, and a dropped `commit` future. The request list shows that nothing is replayed.
+- [x] Offline, Tokio: every public request function settles the owed ROLLBACK first.
 - [ ] Live on 11.4, 11.2, 11.0 and 10.2: a second session sees committed rows and no abandoned rows, and 3,000 dropped statements do not use up the session.
-- [ ] Both pools: a lease returned with a dropped transaction gives a clean session or none.
-- [ ] README, `docs/RUST_NATIVE_DRIVER_DESIGN.md` and `docs/ROADMAP.md` describe the new types.
+- [x] Both pools: a lease returned with a dropped transaction gives a clean session or none.
+- [x] README, `docs/RUST_NATIVE_DRIVER_DESIGN.md` and `docs/ROADMAP.md` describe the new types.
 
 ## References
 
@@ -107,4 +107,4 @@ impl BorrowedStatement<'_> {
 - Sync client: [`crates/cubrid-client/src/lib.rs`](../../crates/cubrid-client/src/lib.rs). Tokio client: [`crates/cubrid-tokio/src/lib.rs`](../../crates/cubrid-tokio/src/lib.rs)
 - Lease cleanup: [`crates/cubrid-pool/src/lib.rs`](../../crates/cubrid-pool/src/lib.rs)
 
-**The sync types exist, the Tokio types do not yet.** A box above is checked when it holds for both clients. The implementation is tracked in [#98](https://github.com/cubrid-lab/cubrid-rs/issues/98).
+The types are implemented ([#98](https://github.com/cubrid-lab/cubrid-rs/issues/98)). The tests are in `tests/borrowed.rs` of the three crates and, for the compile-fail cases, in the rustdoc of `src/borrowed.rs` of both clients. The live box stays open, and #98 with it, until the live tests have passed on all four versions. The CI of a pull request runs them on 11.4 only, `release-preflight.yml` also on 11.2 and 11.0.

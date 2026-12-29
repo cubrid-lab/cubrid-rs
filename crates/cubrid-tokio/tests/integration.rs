@@ -6,7 +6,7 @@
 //! Run with: `cargo test -p cubrid-tokio --test integration -- --ignored`
 
 use cubrid_protocol::value::Value;
-use cubrid_tokio::Client;
+use cubrid_tokio::{Client, Error};
 
 fn test_dsn() -> String {
     std::env::var("CUBRID_TEST_URL")
@@ -1796,4 +1796,82 @@ async fn test_async_a_row_that_cannot_be_decoded_does_not_keep_the_table_locked(
         .execute(&format!("DROP TABLE {table}"), &[])
         .await
         .unwrap();
+}
+
+// ─── Transactions and statements that borrow the client ─────────────────────
+
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_an_abandoned_transaction_leaves_no_rows() {
+    let table = test_table("borrowed_tx");
+    let mut client = Client::connect(&test_dsn()).await.unwrap();
+    let mut other = Client::connect(&test_dsn()).await.unwrap();
+    client.set_auto_commit(true);
+    other.set_auto_commit(true);
+    for sql in [
+        format!("DROP TABLE IF EXISTS {table}"),
+        format!("CREATE TABLE {table} (id INT PRIMARY KEY)"),
+    ] {
+        client.execute(&sql, &[]).await.unwrap();
+    }
+    let insert = format!("INSERT INTO {table} VALUES (?)");
+
+    let mut tx = client.transaction().unwrap();
+    tx.execute(&insert, &[Value::Int(1)]).await.unwrap();
+    let mut statement = tx.statement(&insert).await.unwrap();
+    statement.execute(&[Value::Int(2)]).await.unwrap();
+    statement.close().await.unwrap();
+    let seen = marker_ids(&mut other, &table).await;
+    assert_eq!(seen, [], "not committed yet");
+    tx.commit().await.unwrap();
+    assert_eq!(marker_ids(&mut other, &table).await, [1, 2]);
+
+    // Leaves with an error (the primary key 1 exists) and without a commit.
+    async fn abandon(client: &mut Client, insert: &str, id: i32) -> Result<(), Error> {
+        let mut tx = client.transaction()?;
+        tx.execute(insert, &[Value::Int(id)]).await?;
+        tx.execute(insert, &[Value::Int(1)]).await?;
+        tx.commit().await
+    }
+    abandon(&mut client, &insert, 3).await.unwrap_err();
+    assert!(client.in_transaction(), "the rollback is owed");
+    // With auto-commit on again, this commit must not include row 3.
+    client.execute(&insert, &[Value::Int(4)]).await.unwrap();
+    assert_eq!(marker_ids(&mut other, &table).await, [1, 2, 4]);
+
+    let mut tx = client.transaction().unwrap();
+    tx.execute(&insert, &[Value::Int(5)]).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(marker_ids(&mut other, &table).await, [1, 2, 4]);
+
+    // Closing the client ends the transaction too. Until the server has done so, the
+    // primary key 6 is locked, and this INSERT waits for it.
+    abandon(&mut client, &insert, 6).await.unwrap_err();
+    client.close().await.unwrap();
+    other.execute(&insert, &[Value::Int(6)]).await.unwrap();
+    assert_eq!(marker_ids(&mut other, &table).await, [1, 2, 4, 6]);
+    other
+        .execute(&format!("DROP TABLE {table}"), &[])
+        .await
+        .unwrap();
+}
+
+/// The server allows a session about 2,000 open handles, see
+/// docs/adr/0006-borrowed-transactions-and-statements.md.
+#[tokio::test]
+#[ignore = "requires live CUBRID server; run with: cargo test -- --ignored"]
+async fn test_async_dropped_statements_do_not_use_up_the_session() {
+    let mut client = Client::connect(&test_dsn()).await.unwrap();
+    for i in 0..1500 {
+        let mut statement = client.statement("SELECT 1").await.unwrap();
+        if i % 2 == 0 {
+            assert_eq!(statement.query(&[]).await.unwrap().len(), 1);
+        }
+    }
+    let mut tx = client.transaction().unwrap();
+    for _ in 0..1500 {
+        drop(tx.statement("SELECT 1").await.unwrap());
+    }
+    tx.commit().await.unwrap();
+    client.ping().await.unwrap();
 }
