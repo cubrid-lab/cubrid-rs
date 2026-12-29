@@ -56,7 +56,7 @@ impl BorrowedStatement<'_> {
 
 ### Drop in the sync client
 
-`drop` sends the ROLLBACK or the close request and waits for the reply, bounded by the DSN `timeout` like any other request. With `timeout=0` there is no bound, so `drop` can wait forever for a server that does not answer. It ignores an error: a failed exchange retires the session, and the server rolls back when the connection closes.
+`drop` sends the ROLLBACK or the close request and waits for the reply, bounded by the DSN `timeout` like any other request. With `timeout=0` there is no bound, so `drop` can wait forever for a server that does not answer. It ignores an error, but any failed ROLLBACK or close request, also one that the server refuses, retires the session. The server then rolls back and frees the handles when the connection closes.
 
 ### Drop in the Tokio client
 
