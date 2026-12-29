@@ -31,4 +31,5 @@ in-process peers.
 1. Record acceptance of the release and architecture decisions ([ADRs](adr/README.md), #34).
 2. Run the release preflight on a chosen candidate and publish 0.x crates in order
    ([release policy](RELEASE_POLICY.md)); this needs an explicit maintainer decision.
-3. Decide the statement/transaction ownership types before any API stability claim.
+3. Add the transaction and statement types of [ADR 0006](adr/0006-borrowed-transactions-and-statements.md)
+   before any API stability claim ([#98](https://github.com/cubrid-lab/cubrid-rs/issues/98)).
