@@ -354,7 +354,7 @@ mod tests {
     }
 
     /// An address that refuses connections: the port belongs to the returned socket, which
-    /// does not listen, so no other test can take it.
+    /// does not listen, so the system does not hand it out while the socket lives.
     fn refusing() -> (SocketAddr, TcpStream) {
         let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = TcpStream::connect(peer.local_addr().unwrap()).unwrap();
