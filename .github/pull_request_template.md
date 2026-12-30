@@ -50,3 +50,8 @@ Make sure all items are marked when you submit the pull-request.
 
 - [ ] This change is justified by `cubrid-rs`'s own Rust crate API, CAS protocol, Cargo/MSRV requirements, or verified CUBRID behavior, not another language's design precedent or release schedule.
 - [ ] External references, if any, are explicitly needed for tested Cargo consumers or independent database comparison and do not replace this repository's tests, issue ownership, or approval.
+
+## Agent involvement (if material)
+
+- Agent role and scope of human verification:
+- For an authorized autonomous task, local non-reserved issue and accountable operator:
