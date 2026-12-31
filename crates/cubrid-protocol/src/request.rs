@@ -569,6 +569,12 @@ mod tests {
             check_bind_params(1, &[value.into()]).map_err(|e| e.to_string())
         };
         assert!(check(vec![1.into(), Value::Null, 2.into()]).is_ok());
+        // The check compares the CAS types, not the Rust variants: `Bool`
+        // and `Short` both bind as `SMALLINT`, so this mix is fine...
+        assert!(check(vec![Value::Bool(true), Value::Null, Value::Short(2)]).is_ok());
+        // ...but `Short` and `Int` bind as different types, so it is not.
+        let error = check(vec![Value::Short(2), Value::Int(2)]).unwrap_err();
+        assert!(error.contains("parameter 1 is a collection with elements of different types"));
         let error = check(vec![1.into(), "a".into()]).unwrap_err();
         assert!(error.contains("parameter 1 is a collection with elements of different types"));
         let inner = Collection::new(CollectionKind::Set, [1]);

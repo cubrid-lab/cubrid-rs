@@ -157,8 +157,11 @@ pub struct Collection {
 impl Collection {
     /// A collection to bind as a parameter.
     ///
-    /// Elements other than `NULL` must be of the same variant. Binding checks this, and the
-    /// server converts them to the element type of the column.
+    /// Elements other than `NULL` must bind as the same CAS type. That is not quite the same
+    /// as the same Rust variant: `Bool` and `Short` both bind as `SMALLINT`, so they may be
+    /// mixed, while `Short` and `Int` may not. Binding checks this on the client and rejects
+    /// a mixed collection before anything is sent; the server then converts the elements to
+    /// the element type of the column.
     pub fn new(kind: CollectionKind, elements: impl IntoIterator<Item = impl Into<Value>>) -> Self {
         let elements: Vec<Value> = elements.into_iter().map(Into::into).collect();
         let element_type = elements
