@@ -118,8 +118,9 @@ docker compose up -d --wait
 docker compose exec -T cubrid csql -u dba testdb -c "SELECT VERSION()"
 ```
 
-Use `csql` for the SQL and a short Rust program or a focused ignored test to reproduce.
+Reproduce with a focused ignored test or a short Rust program, and use `csql` to look at the data. If `CUBRID_TEST_DSN` is set, make sure that it names this server.
 
+- Start both runs from the same data: use tables of your own, and recreate them in between.
 - Show the person you work with the command, the CUBRID version and both results, and suggest that they run it themselves.
 - If Docker is not available, say that this was not run. Offline tests do not replace it.
 - Changes to documentation only do not need it.
