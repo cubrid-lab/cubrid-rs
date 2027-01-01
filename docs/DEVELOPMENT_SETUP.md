@@ -116,8 +116,8 @@ The repository contains `docker-compose.yml` with default CUBRID 11.4 (override 
 
 ```sh
 make try
-export CUBRID_TEST_URL='cubrid://dba:@localhost:33000/testdb'
-export CUBRID_DSN='cubrid://dba:@localhost:33000/testdb'
+export CUBRID_TEST_URL="cubrid://dba:@localhost:${CUBRID_TEST_PORT:-33000}/testdb"
+export CUBRID_DSN="$CUBRID_TEST_URL"
 cargo test --workspace -- --ignored
 make docker-down
 ```
