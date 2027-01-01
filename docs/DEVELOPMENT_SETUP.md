@@ -112,7 +112,7 @@ server or variable is missing.
 
 ## Live CUBRID setup
 
-The repository contains `docker-compose.yml` with default CUBRID 11.4 (override with `CUBRID_VERSION=11.2 docker compose up -d` to investigate an older server), `CUBRID_DB=testdb` and host port 33000. Integration helpers use **both** `CUBRID_TEST_URL` (clients) and `CUBRID_DSN` (pool). Run only with an isolated disposable broker/database:
+The repository contains `docker-compose.yml` with default CUBRID 11.4 (override with `CUBRID_VERSION=11.2 make try` to investigate an older server), `CUBRID_DB=testdb` and host port 33000. Integration helpers use **both** `CUBRID_TEST_URL` (clients) and `CUBRID_DSN` (pool). Run only with an isolated disposable broker/database:
 
 ```sh
 make try
