@@ -404,7 +404,7 @@ Use the [development setup guide](docs/DEVELOPMENT_SETUP.md) for the actual lang
 | Package | Description |
 |:---|:---|
 | [cubrid-rs](https://github.com/cubrid-lab/cubrid-rs) | Native Rust CUBRID workspace |
-| [sea-orm-cubrid](https://github.com/cubrid-lab/sea-orm-cubrid) | SeaORM backend for CUBRID |
+| [diesel-cubrid](https://github.com/cubrid-lab/diesel-cubrid) | Pre-release Diesel backend built on cubrid-rs |
 
 ## Disclaimer
 
