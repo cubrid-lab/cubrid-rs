@@ -29,7 +29,7 @@ Tokio client.
 | `cubrid-client` | Blocking connection, query/statement/cursor/transaction API | Tokio execution or ORM clause generation |
 | `cubrid-tokio` | Async socket, cancellation-safe request flow and cursor fetching | Re-encoding protocol concepts independently |
 | `cubrid-pool` | Pool limits, lease ownership, idle validation, fair waiting and shutdown | Implicitly sharing a physical connection between active transactions |
-| `sea-orm-cubrid` (other repo) | SeaORM/SeaQuery semantics, schema mappings, query and result adapter | CAS protocol or transport |
+| ORM adapters (separate repositories) | Framework-specific SQL, schema mappings, query and result adapters | CAS protocol or transport |
 
 ## Current contracts
 

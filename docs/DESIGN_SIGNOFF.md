@@ -49,7 +49,7 @@ For each feature or bug: first run a targeted test that fails for the intended r
 
 **Role:** Rust protocol, blocking client, Tokio client and connection pool.
 
-Transport-independent `cubrid-protocol` handles bounded framing and codecs. `cubrid-client` blocking I/O, `cubrid-tokio` async and `cubrid-pool` leases each own separate Rust contracts; SeaORM SQL belongs in the adapter repository.
+Transport-independent `cubrid-protocol` handles bounded framing and codecs. `cubrid-client` blocking I/O, `cubrid-tokio` async and `cubrid-pool` leases each own separate Rust contracts; ORM-specific SQL belongs in the respective adapter repository.
 
 ## Open obligations
 

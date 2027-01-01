@@ -30,7 +30,7 @@ A release's **version, supported runtime/database ranges, published package expo
 - Specify public API and compatible Cargo dependency ranges per workspace crate, including feature flags, `Send`/`Sync`, error and ownership contracts.
 - Decide between workspace-synchronized and independent crate versions before 1.0, based on actual per-crate readiness; do not change Cargo metadata solely to match version numbers.
 - Publish dependency crates in a resolvable order and verify each real external Cargo consumer before declaring the whole workspace stable.
-- Treat SeaORM or other ORM packages as optional consumers of the published Rust interfaces. Their releases and independently tested compatibility ranges do not determine this workspace's version or schedule.
+- Treat ORM packages as optional consumers of the published Rust interfaces. Their releases and independently tested compatibility ranges do not determine this workspace's version or schedule.
 - Record verified CUBRID server-version support and mark all untested combinations unverified.
 
 ## Workflow and release notes
@@ -90,7 +90,7 @@ Design PRs may be developed as drafts in parallel, but **must not be treated as 
 - Public structs/enums, trait implementations, lifetimes, async future bounds, `Send`/`Sync` guarantees, optional features, error variants, MSRV and Cargo feature unification may break consumers; consider each in version classification. Treat MSRV increases as a supported-consumer compatibility change and document migration.
 - Dependency/publish ordering is `cubrid-protocol` first, then its dependents (`cubrid-client`, `cubrid-tokio`), followed by `cubrid-pool` after all its dependencies exist in the registry. Resolve actual graph and versioned `path` dependencies before attempting a publish; **do not** assume the current path-only manifests are registry-release ready.
 - Per-crate release validation: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`, MSRV check, cargo package/publish dry run of the exact crate and a clean external-consumer test. Add live DB/connection and async cancellation/pool tests for claims made.
-- The SeaORM adapter is a **separately published crate**. Coordinate an evidenced compatible v1 generation with it; do not copy its MSRV or its minor/patch numbers into this workspace.
+- ORM adapters are **separate packages**. Coordinate independently verified compatibility where relevant; do not copy their MSRV or minor/patch numbers into this workspace.
 
 Related: [Rust API policy #30](https://github.com/cubrid-lab/cubrid-rs/issues/30), [MSRV CI #33](https://github.com/cubrid-lab/cubrid-rs/issues/33), [native Rust design #34](https://github.com/cubrid-lab/cubrid-rs/issues/34).
 
