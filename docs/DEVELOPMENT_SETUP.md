@@ -115,11 +115,11 @@ server or variable is missing.
 The repository contains `docker-compose.yml` with default CUBRID 11.4 (override with `CUBRID_VERSION=11.2 docker compose up -d` to investigate an older server), `CUBRID_DB=testdb` and host port 33000. Integration helpers use **both** `CUBRID_TEST_URL` (clients) and `CUBRID_DSN` (pool). Run only with an isolated disposable broker/database:
 
 ```sh
-docker compose up -d
+make try
 export CUBRID_TEST_URL='cubrid://dba:@localhost:33000/testdb'
 export CUBRID_DSN='cubrid://dba:@localhost:33000/testdb'
 cargo test --workspace -- --ignored
-docker compose down
+make docker-down
 ```
 
 The ignored-test selector alone is insufficient evidence; verify a nonzero count of actual SQL-executing tests and capture pass/fail/skip on named CUBRID versions. Pull-request and main CI run the live suite on CUBRID **11.4** only; the job records the server version and image digest in its summary and fails if no live test ran. CUBRID 11.0 and 11.2 run only in the manually dispatched `Release preflight` workflow (see `RELEASE_POLICY.md`). Until a run is recorded, 11.0/11.2 are not claimed as tested on the current code.
