@@ -13,7 +13,8 @@ After:
 ## Changes
 
 <!-- What changed, and what you left out on purpose. Name the crates it affects. For a public API,
-MSRV, dependency or breaking change, link the maintainer's decision and add migration notes. -->
+MSRV, dependency or breaking change, link the maintainer's decision, or say that it is pending, and
+add migration notes. -->
 
 -
 
@@ -21,8 +22,9 @@ MSRV, dependency or breaking change, link the maintainer's decision and add migr
 
 <!-- Results of `cargo test --workspace`, `cargo clippy --workspace -- -D warnings` and
 `cargo fmt --all -- --check`, and the checks you did not run and why. For a fix, name the test that
-failed before the change. For protocol, transaction or pool changes, cover the failure case and add
-the live result with the CUBRID version; ignored tests do not count. See docs/ENGINEERING_INVARIANTS.md. -->
+failed before the change, or say why there is none. For protocol, transaction or pool changes, cover
+the failure case and add the live result with the CUBRID version. Live tests are `#[ignore]`d, so a
+run without `-- --ignored` skips them and is not a live result. See docs/ENGINEERING_INVARIANTS.md. -->
 
 -
 
