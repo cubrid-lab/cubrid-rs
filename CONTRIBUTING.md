@@ -51,6 +51,21 @@ identities or require repetitive credit boilerplate.
 
 ---
 
+## Run CUBRID locally
+
+You need Docker with Compose v2 and `make`.
+
+```bash
+make try                             # start CUBRID, wait for it and run a first query
+make csql                            # open CUBRID's SQL shell; ;exit leaves it
+make csql SQL="SELECT VERSION()"     # run one statement
+make docker-down                     # stop it and keep the data
+```
+
+If port 33000 is taken, add `CUBRID_TEST_PORT=33522`, or any free port, to each command.
+Tests and examples that connect to this server need the same port in their own setting.
+The database is `testdb`, the user is `dba` and the password is empty.
+
 ## Development Setup
 
 ### Prerequisites
@@ -96,10 +111,11 @@ cargo test --workspace
 ### Integration Tests (Requires CUBRID)
 
 ```bash
-docker compose up -d
-export CUBRID_TEST_DSN="cubrid://dba:@localhost:33000/testdb"
+make try
+export CUBRID_TEST_URL="cubrid://dba:@localhost:${CUBRID_TEST_PORT:-33000}/testdb"
+export CUBRID_DSN="$CUBRID_TEST_URL"
 cargo test --workspace -- --ignored
-docker compose down
+make docker-down
 ```
 
 ---
